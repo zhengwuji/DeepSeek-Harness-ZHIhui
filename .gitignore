@@ -1,0 +1,25 @@
+# Dependencies & build caches
+node_modules/
+.pnpm-store/
+
+# Local runtime state & secrets (never commit!)
+bridge.json
+config.json
+tasks.json
+metrics.json
+checkpoints/
+Backups/
+*.bak
+*.bak.*
+*.tmp
+*.log
+*.tgz
+.env
+.env.*
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

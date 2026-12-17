@@ -1,0 +1,5 @@
+# dsh-commander bundle patch: mounts the DSH Commander host plugin.
+# Its ./client bundle is loaded automatically by DSH Desktop web shell.
+- insert:
+    - id: dsh-commander
+      name: dsh-commander
