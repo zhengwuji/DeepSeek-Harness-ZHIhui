@@ -1,13 +1,69 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 
 const MAX_OUTPUT_CHARS = 3500;
 
+let cachedPwshAvailable = null;
+
+function hasPwsh() {
+  if (cachedPwshAvailable !== null) return cachedPwshAvailable;
+  if (process.platform !== 'win32') {
+    cachedPwshAvailable = false;
+    return false;
+  }
+  try {
+    execFileSync('pwsh.exe', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], {
+      windowsHide: true,
+      timeout: 3000,
+      stdio: 'ignore',
+    });
+    cachedPwshAvailable = true;
+  } catch {
+    cachedPwshAvailable = false;
+  }
+  return cachedPwshAvailable;
+}
+
+function looksLikePowerShell(cmd) {
+  return /(^|\s)(\$env:|\$PS|Get-|Set-|Test-|Write-|Select-|Where-|ForEach-Object|Remove-Item|Copy-Item|New-Item)/i.test(cmd);
+}
+
+function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 4000,
+        stdio: 'ignore',
+      });
+    } catch {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+    return;
+  }
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  }
+  setTimeout(() => {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }, 1200);
+}
+
 /**
  * Run a silent, non-intrusive verification command (build / lint / test) inside `cwd`.
- * Uses `windowsHide: true` and `CI=1` so it never pops a foreground window or steals focus.
+ * - On Windows, defaults to `cmd.exe /d /s /c` so POSIX-style `&&` chains like `npm run build && npm test`
+ *   work natively without PowerShell 5.1 syntax errors. Falls back to pwsh/powershell for explicit PS cmdlets.
+ * - On timeout, kills the full child process tree (`taskkill /T /F` on Windows, process group kill on POSIX)
+ *   so background servers / node / playwright grandchildren never leak as orphans.
  */
-export function runVerifyCommand(command, cwd, timeoutSec = 120) {
+export function runVerifyCommand(command, cwd, timeoutSec = 120, options = {}) {
   return new Promise((resolve) => {
     const cmd = typeof command === 'string' ? command.trim() : '';
     if (!cmd) {
@@ -16,6 +72,7 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120) {
         passed: true,
         exitCode: 0,
         command: '',
+        shellUsed: '',
         durationMs: 0,
         outputPreview: '',
       });
@@ -26,33 +83,65 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120) {
         passed: false,
         exitCode: -1,
         command: cmd,
+        shellUsed: '',
         durationMs: 0,
         outputPreview: `Verify directory does not exist: ${cwd}`,
       });
     }
 
     const started = Date.now();
-    const timeoutMs = Math.min(Math.max(Number(timeoutSec) || 120, 5), 600) * 1000;
+    const timeoutMs = Math.min(Math.max(Number(timeoutSec) || 120, 2), 600) * 1000;
     const isWin = process.platform === 'win32';
-    const shellBin = isWin ? 'powershell.exe' : '/bin/sh';
-    const shellArgs = isWin
-      ? ['-NoProfile', '-NonInteractive', '-Command', cmd]
-      : ['-lc', cmd];
+    let child;
+    let shellUsed;
+
+    if (isWin) {
+      const preferPs = options?.shell === 'powershell' || looksLikePowerShell(cmd);
+      if (preferPs) {
+        shellUsed = hasPwsh() ? 'pwsh.exe' : 'powershell.exe';
+        child = spawn(shellUsed, ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+          cwd,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            CI: '1',
+            PYTHONIOENCODING: 'utf-8',
+          },
+        });
+      } else {
+        shellUsed = process.env.ComSpec || 'cmd.exe';
+        // Using `shell: true` lets Node.js pass verbatim cmd.exe /d /s /c arguments so quotes & && work natively
+        child = spawn(cmd, {
+          cwd,
+          shell: true,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            CI: '1',
+            PYTHONIOENCODING: 'utf-8',
+          },
+        });
+      }
+    } else {
+      shellUsed = '/bin/sh';
+      child = spawn('/bin/sh', ['-lc', cmd], {
+        cwd,
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          CI: '1',
+          PYTHONIOENCODING: 'utf-8',
+        },
+      });
+    }
 
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let settled = false;
-
-    const child = spawn(shellBin, shellArgs, {
-      cwd,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        CI: '1',
-      },
-    });
 
     const appendBounded = (prev, chunk) => {
       const next = prev + chunk.toString('utf8');
@@ -79,6 +168,7 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120) {
         timedOut,
         exitCode: typeof exitCode === 'number' ? exitCode : -1,
         command: cmd,
+        shellUsed,
         durationMs: Date.now() - started,
         outputPreview,
       });
@@ -86,14 +176,7 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      }, 1500);
+      killProcessTree(child);
       finish(-1, `Verification command timed out after ${Math.round(timeoutMs / 1000)}s`);
     }, timeoutMs);
 

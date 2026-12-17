@@ -1,11 +1,11 @@
 {
   "name": "dsh-commander",
   "displayName": "DSH Commander",
-  "version": "2.2.0",
-  "description": "远程指挥本机 DSH Desktop（使用用户事先选好的模型）执行开发与制作任务，并在 Antigravity 内完成独立审核、打回返工、兜底完善与最终交付。",
+  "version": "2.4.0",
+  "description": "让 Antigravity 协同指挥本机 DSH Desktop 使用用户预选模型进行开发，支持远程审批、Unified Diff/单文件回滚、SSE 实时进度、项目级 Profile、模型健康断路器、Git Worktree 并行与全链路自动验收。",
+  "author": "DSH Commander",
   "logo": "assets/logo.svg",
-  "suggestedPrompts": [
-    "检查 DSH Desktop 在线状态和当前选好的接单模型",
-    "把这个开发任务派给 DSH 去做，完成后帮我审核实测，不对就让它继续改，全部通过后再给我"
-  ]
+  "skills": "skills",
+  "rules": "rules",
+  "mcpServers": "mcp_config.json"
 }

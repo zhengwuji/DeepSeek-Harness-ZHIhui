@@ -8,11 +8,21 @@ const IGNORE_DIRS = new Set([
   'node_modules',
   '.next',
   '.nuxt',
+  '.svelte-kit',
+  '.turbo',
+  '.parcel-cache',
+  '.pnpm-store',
+  'coverage',
+  'vendor',
   'dist',
   'build',
   'out',
+  'bin',
+  'obj',
   'target',
   '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
   '.venv',
   'venv',
   '.cache',
@@ -21,31 +31,76 @@ const IGNORE_DIRS = new Set([
 const MAX_SCAN_FILES = 1500;
 const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES = 25 * 1024 * 1024;
+const MAX_DIFF_FILE_BYTES = 256 * 1024;
 
 function runGit(cwd, args) {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
     cwd,
     encoding: 'utf8',
     windowsHide: true,
     timeout: 15000,
     stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
+  }).trimEnd();
 }
 
 function isGitRepo(cwd) {
   if (!cwd || !fs.existsSync(cwd)) return false;
   try {
-    const out = runGit(cwd, ['rev-parse', '--is-inside-work-tree']);
+    const out = runGit(cwd, ['rev-parse', '--is-inside-work-tree']).trim();
     return out === 'true';
   } catch {
     return false;
   }
 }
 
+function getGitTopLevel(cwd) {
+  try {
+    return path.resolve(runGit(cwd, ['rev-parse', '--show-toplevel']).trim());
+  } catch {
+    return path.resolve(cwd);
+  }
+}
+
+function normalizeRelPath(p) {
+  return String(p || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/\/+$/, '');
+}
+
+function isSafeRelativePath(rel) {
+  const norm = normalizeRelPath(rel);
+  if (!norm || norm.startsWith('/') || /^[A-Za-z]:/.test(norm)) return false;
+  const parts = norm.split('/');
+  return !parts.includes('..');
+}
+
+function toCwdRelative(repoRel, relPrefix) {
+  const norm = normalizeRelPath(repoRel);
+  if (!relPrefix) return norm;
+  if (norm === relPrefix) return '';
+  if (norm.startsWith(`${relPrefix}/`)) return norm.slice(relPrefix.length + 1);
+  return null;
+}
+
+function toRepoRelative(cwdRel, relPrefix) {
+  const norm = normalizeRelPath(cwdRel);
+  if (!relPrefix) return norm;
+  return norm ? `${relPrefix}/${norm}` : relPrefix;
+}
+
 function hashFile(filePath) {
   const h = createHash('sha1');
   h.update(fs.readFileSync(filePath));
   return h.digest('hex');
+}
+
+function isLikelyBinary(buf) {
+  const len = Math.min(buf.length, 4096);
+  for (let i = 0; i < len; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
 }
 
 function scanDirectoryManifest(rootDir) {
@@ -102,7 +157,12 @@ function parseGitStatusPorcelain(output) {
   for (const rawLine of output.split(/\r?\n/)) {
     if (!rawLine || rawLine.length < 4) continue;
     const code = rawLine.slice(0, 2);
-    const file = rawLine.slice(3).trim();
+    let file = rawLine.slice(3).trim();
+    if (file.includes(' -> ')) {
+      file = file.split(' -> ').pop().trim();
+    }
+    file = normalizeRelPath(file);
+    if (!file) continue;
     if (code === '??' || code.includes('A')) added.push(file);
     else if (code.includes('D')) deleted.push(file);
     else modified.push(file);
@@ -110,9 +170,18 @@ function parseGitStatusPorcelain(output) {
   return { added, modified, deleted };
 }
 
+function listTrackedFilesAtRef(gitRoot, ref, pathspec = '.') {
+  try {
+    const out = runGit(gitRoot, ['ls-tree', '-r', '--name-only', ref, '--', pathspec]);
+    return new Set(out ? out.split(/\r?\n/).map(normalizeRelPath).filter(Boolean) : []);
+  } catch {
+    return new Set();
+  }
+}
+
 /**
  * Create a non-destructive pre-task checkpoint for `cwd`.
- * - Git repos: records HEAD + `git stash create` tree (does not alter working tree or stash list) + pre-existing untracked files.
+ * - Git repos: records HEAD + `git stash create` tree + gitRoot/relPrefix + pre-existing untracked files.
  * - Non-Git dirs: records file manifest and backs up small files (<= 25MB total) into `checkpointsDir/<sessionId>/files`.
  */
 export function createCheckpoint(cwd, sessionId, checkpointsDir) {
@@ -122,32 +191,36 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
   const cpDir = path.join(checkpointsDir, sessionId);
   fs.mkdirSync(cpDir, { recursive: true });
   const createdAt = new Date().toISOString();
+  const absCwd = path.resolve(cwd);
 
-  if (isGitRepo(cwd)) {
+  if (isGitRepo(absCwd)) {
+    const gitRoot = getGitTopLevel(absCwd);
+    const relPrefix = normalizeRelPath(path.relative(gitRoot, absCwd));
     let head = '';
     try {
-      head = runGit(cwd, ['rev-parse', 'HEAD']);
+      head = runGit(gitRoot, ['rev-parse', 'HEAD']).trim();
     } catch {
       head = '';
     }
     let stashTree = '';
     try {
-      // Creates a dangling commit capturing current working tree + index without modifying repo state
-      stashTree = runGit(cwd, ['stash', 'create']);
+      stashTree = runGit(gitRoot, ['stash', 'create']).trim();
     } catch {
       stashTree = '';
     }
     let preUntracked = [];
     try {
-      const u = runGit(cwd, ['ls-files', '--others', '--exclude-standard']);
-      preUntracked = u ? u.split(/\r?\n/).filter(Boolean) : [];
+      const u = runGit(absCwd, ['ls-files', '--others', '--exclude-standard']);
+      preUntracked = u ? u.split(/\r?\n/).map(normalizeRelPath).filter(Boolean) : [];
     } catch {
       preUntracked = [];
     }
     const baseRef = stashTree || head;
     const meta = {
       kind: 'git',
-      cwd: path.resolve(cwd),
+      cwd: absCwd,
+      gitRoot,
+      relPrefix,
       sessionId,
       createdAt,
       head,
@@ -162,20 +235,24 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
       createdAt,
       baseRef: baseRef ? baseRef.slice(0, 12) : '',
       canRollback: Boolean(baseRef),
+      backupComplete: true,
     };
   }
 
   // Non-git folder: manifest + bounded file backup
-  const manifest = scanDirectoryManifest(cwd);
+  const manifest = scanDirectoryManifest(absCwd);
   const backupRoot = path.join(cpDir, 'files');
   let copiedBytes = 0;
   let backupComplete = !manifest.truncated;
+  const unbackedFiles = [];
+
   for (const [rel, info] of Object.entries(manifest.files)) {
     if (info.size > MAX_SNAPSHOT_FILE_BYTES || copiedBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) {
       backupComplete = false;
+      unbackedFiles.push(rel);
       continue;
     }
-    const src = path.join(cwd, rel);
+    const src = path.join(absCwd, rel);
     const dst = path.join(backupRoot, rel);
     try {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -183,17 +260,20 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
       copiedBytes += info.size;
     } catch {
       backupComplete = false;
+      unbackedFiles.push(rel);
     }
   }
 
   const meta = {
     kind: 'snapshot',
-    cwd: path.resolve(cwd),
+    cwd: absCwd,
     sessionId,
     createdAt,
     fileCount: Object.keys(manifest.files).length,
     copiedBytes,
     backupComplete,
+    truncatedScan: manifest.truncated,
+    unbackedFiles: unbackedFiles.slice(0, 100),
     manifest: manifest.files,
     rolledBackAt: null,
   };
@@ -202,11 +282,14 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
     kind: 'snapshot',
     createdAt,
     fileCount: meta.fileCount,
+    copiedBytes,
+    backupComplete,
+    partialWarning: backupComplete ? '' : '目录文件超过快照限额（>1500 文件或 >25MB），回滚仅能恢复已备份文件',
     canRollback: true,
   };
 }
 
-function loadCheckpointMeta(sessionId, checkpointsDir) {
+export function loadCheckpointMeta(sessionId, checkpointsDir) {
   const p = path.join(checkpointsDir, sessionId, 'meta.json');
   if (!fs.existsSync(p)) return null;
   try {
@@ -218,6 +301,7 @@ function loadCheckpointMeta(sessionId, checkpointsDir) {
 
 /**
  * Compute file changes & diff summary since the checkpoint (or current git status if no checkpoint).
+ * Returned file paths are always relative to `targetCwd`.
  */
 export function computeChanges(cwd, sessionId, checkpointsDir) {
   const meta = loadCheckpointMeta(sessionId, checkpointsDir);
@@ -236,35 +320,46 @@ export function computeChanges(cwd, sessionId, checkpointsDir) {
 
   if (meta?.kind === 'git' || (!meta && isGitRepo(targetCwd))) {
     try {
+      const gitRoot = meta?.gitRoot || getGitTopLevel(targetCwd);
+      const relPrefix = typeof meta?.relPrefix === 'string'
+        ? meta.relPrefix
+        : normalizeRelPath(path.relative(gitRoot, path.resolve(targetCwd)));
+      const pathspec = relPrefix || '.';
       const baseRef = meta?.baseRef || 'HEAD';
+
       let diffNameStatus = '';
       try {
-        diffNameStatus = runGit(targetCwd, ['diff', '--name-status', baseRef]);
+        diffNameStatus = runGit(gitRoot, ['diff', '--name-status', baseRef, '--', pathspec]);
       } catch {
         diffNameStatus = '';
       }
+
       const added = [];
       const modified = [];
       const deleted = [];
       for (const line of diffNameStatus.split(/\r?\n/)) {
         if (!line) continue;
-        const [st, ...rest] = line.split('\t');
-        const file = rest.join('\t').trim();
-        if (!file) continue;
-        if (st.startsWith('A')) added.push(file);
-        else if (st.startsWith('D')) deleted.push(file);
-        else modified.push(file);
+        const parts = line.split('\t');
+        const st = parts[0] || '';
+        const repoFile = (st.startsWith('R') || st.startsWith('C'))
+          ? parts[2] || parts[1] || ''
+          : parts.slice(1).join('\t');
+        const cwdFile = toCwdRelative(repoFile, relPrefix);
+        if (!cwdFile) continue;
+        if (st.startsWith('A')) added.push(cwdFile);
+        else if (st.startsWith('D')) deleted.push(cwdFile);
+        else modified.push(cwdFile);
       }
 
       // Include newly created untracked files since checkpoint
       let curUntracked = [];
       try {
         const u = runGit(targetCwd, ['ls-files', '--others', '--exclude-standard']);
-        curUntracked = u ? u.split(/\r?\n/).filter(Boolean) : [];
+        curUntracked = u ? u.split(/\r?\n/).map(normalizeRelPath).filter(Boolean) : [];
       } catch {
         curUntracked = [];
       }
-      const preSet = new Set(meta?.preUntracked || []);
+      const preSet = new Set((meta?.preUntracked || []).map(normalizeRelPath));
       for (const f of curUntracked) {
         if (!preSet.has(f) && !added.includes(f)) {
           added.push(f);
@@ -273,24 +368,36 @@ export function computeChanges(cwd, sessionId, checkpointsDir) {
 
       let diffStat = '';
       try {
-        diffStat = runGit(targetCwd, ['diff', '--stat', baseRef]);
+        diffStat = runGit(gitRoot, ['diff', '--stat', baseRef, '--', pathspec]);
       } catch {
         diffStat = '';
       }
 
       // Fallback to porcelain if no HEAD yet (empty git repo)
       if (!meta?.baseRef && added.length === 0 && modified.length === 0 && deleted.length === 0) {
-        const por = parseGitStatusPorcelain(runGit(targetCwd, ['status', '--porcelain']));
-        added.push(...por.added);
-        modified.push(...por.modified);
-        deleted.push(...por.deleted);
+        const por = parseGitStatusPorcelain(runGit(gitRoot, ['status', '--porcelain', '--', pathspec]));
+        for (const f of por.added) {
+          const cf = toCwdRelative(f, relPrefix);
+          if (cf) added.push(cf);
+        }
+        for (const f of por.modified) {
+          const cf = toCwdRelative(f, relPrefix);
+          if (cf) modified.push(cf);
+        }
+        for (const f of por.deleted) {
+          const cf = toCwdRelative(f, relPrefix);
+          if (cf) deleted.push(cf);
+        }
       }
 
       return {
         available: true,
         kind: 'git',
         cwd: targetCwd,
+        gitRoot,
+        relPrefix,
         canRollback: Boolean(meta?.baseRef),
+        backupComplete: true,
         added,
         modified,
         deleted,
@@ -343,6 +450,8 @@ export function computeChanges(cwd, sessionId, checkpointsDir) {
       kind: 'snapshot',
       cwd: targetCwd,
       canRollback: true,
+      backupComplete: meta.backupComplete !== false,
+      partialRollback: meta.backupComplete === false,
       added,
       modified,
       deleted,
@@ -362,11 +471,210 @@ export function computeChanges(cwd, sessionId, checkpointsDir) {
   };
 }
 
+function buildSimpleUnifiedDiff(relPath, beforeText, afterText) {
+  const a = beforeText === null ? [] : beforeText.replace(/\r\n/g, '\n').split('\n');
+  const b = afterText === null ? [] : afterText.replace(/\r\n/g, '\n').split('\n');
+
+  const header = [
+    `diff --git a/${relPath} b/${relPath}`,
+    `--- ${beforeText === null ? '/dev/null' : `a/${relPath}`}`,
+    `+++ ${afterText === null ? '/dev/null' : `b/${relPath}`}`,
+  ];
+
+  if (beforeText === null) {
+    const preview = b.slice(0, 120);
+    const lines = preview.map((l) => `+${l}`);
+    if (b.length > 120) lines.push(`+... (${b.length - 120} more lines truncated)`);
+    return [...header, `@@ -0,0 +1,${preview.length} @@`, ...lines].join('\n');
+  }
+  if (afterText === null) {
+    const preview = a.slice(0, 80);
+    const lines = preview.map((l) => `-${l}`);
+    if (a.length > 80) lines.push(`-... (${a.length - 80} more lines truncated)`);
+    return [...header, `@@ -1,${preview.length} +0,0 @@`, ...lines].join('\n');
+  }
+
+  // Trim common prefix & suffix for concise hunk output
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA -= 1;
+    endB -= 1;
+  }
+
+  if (start > endA && start > endB) return '';
+
+  const ctxStart = Math.max(0, start - 3);
+  const ctxEndA = Math.min(a.length - 1, endA + 3);
+  const ctxEndB = Math.min(b.length - 1, endB + 3);
+
+  const hunkLines = [];
+  for (let i = ctxStart; i < start; i += 1) hunkLines.push(` ${a[i]}`);
+  const delSlice = a.slice(start, endA + 1);
+  const addSlice = b.slice(start, endB + 1);
+  for (const l of delSlice.slice(0, 100)) hunkLines.push(`-${l}`);
+  if (delSlice.length > 100) hunkLines.push(`-... (${delSlice.length - 100} removed lines omitted)`);
+  for (const l of addSlice.slice(0, 100)) hunkLines.push(`+${l}`);
+  if (addSlice.length > 100) hunkLines.push(`+... (${addSlice.length - 100} added lines omitted)`);
+  for (let i = endA + 1; i <= ctxEndA; i += 1) hunkLines.push(` ${a[i]}`);
+
+  return [
+    ...header,
+    `@@ -${ctxStart + 1},${ctxEndA - ctxStart + 1} +${ctxStart + 1},${ctxEndB - ctxStart + 1} @@`,
+    ...hunkLines,
+  ].join('\n');
+}
+
+function readTextPreview(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return { exists: false, text: null, binary: false, tooLarge: false };
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return { exists: false, text: null, binary: false, tooLarge: false };
+    if (st.size > MAX_DIFF_FILE_BYTES) {
+      return { exists: true, text: null, binary: false, tooLarge: true, size: st.size };
+    }
+    const buf = fs.readFileSync(filePath);
+    if (isLikelyBinary(buf)) {
+      return { exists: true, text: null, binary: true, tooLarge: false, size: st.size };
+    }
+    return { exists: true, text: buf.toString('utf8'), binary: false, tooLarge: false, size: st.size };
+  } catch {
+    return { exists: false, text: null, binary: false, tooLarge: false };
+  }
+}
+
 /**
- * Roll back a task's working directory to its pre-task checkpoint.
+ * Compute truncation-safe unified diff text for review by external AI or panel UI.
+ * Supports filtering by `files` (relative to task `cwd`).
+ */
+export function computeUnifiedDiff(cwd, sessionId, checkpointsDir, options = {}) {
+  const maxChars = Math.min(Math.max(Number(options?.maxChars) || 16000, 1000), 64000);
+  const filterFiles = Array.isArray(options?.files)
+    ? options.files.map(normalizeRelPath).filter(isSafeRelativePath)
+    : [];
+  const filterSet = filterFiles.length > 0 ? new Set(filterFiles) : null;
+
+  const changes = computeChanges(cwd, sessionId, checkpointsDir);
+  if (!changes.available) {
+    return {
+      available: false,
+      reason: changes.reason || 'No changes available',
+      diff: '',
+      truncated: false,
+      files: [],
+    };
+  }
+
+  const meta = loadCheckpointMeta(sessionId, checkpointsDir);
+  const targetCwd = changes.cwd;
+  const allChanged = [...changes.added, ...changes.modified, ...changes.deleted];
+  const selected = filterSet ? allChanged.filter((f) => filterSet.has(f)) : allChanged;
+
+  if (selected.length === 0) {
+    return {
+      available: true,
+      kind: changes.kind,
+      cwd: targetCwd,
+      files: [],
+      diff: '',
+      truncated: false,
+    };
+  }
+
+  const chunks = [];
+
+  if (changes.kind === 'git') {
+    const gitRoot = changes.gitRoot || getGitTopLevel(targetCwd);
+    const relPrefix = changes.relPrefix || '';
+    const baseRef = meta?.baseRef || 'HEAD';
+
+    // 1. Tracked / modified / deleted / staged-added files via `git diff`
+    const repoPaths = selected.map((f) => toRepoRelative(f, relPrefix));
+    try {
+      const gitDiff = runGit(gitRoot, ['diff', '--unified=3', baseRef, '--', ...repoPaths]);
+      if (gitDiff) chunks.push(gitDiff);
+    } catch {
+      // ignore if empty repo without HEAD
+    }
+
+    // 2. Untracked new files preview
+    let curUntracked = [];
+    try {
+      const u = runGit(targetCwd, ['ls-files', '--others', '--exclude-standard']);
+      curUntracked = u ? u.split(/\r?\n/).map(normalizeRelPath).filter(Boolean) : [];
+    } catch {
+      curUntracked = [];
+    }
+    const untrackedSet = new Set(curUntracked);
+    for (const rel of selected) {
+      if (!untrackedSet.has(rel)) continue;
+      const info = readTextPreview(path.join(targetCwd, rel));
+      if (info.binary) {
+        chunks.push(`diff --git a/${rel} b/${rel}\nnew file (binary, ${info.size} bytes)`);
+      } else if (info.tooLarge) {
+        chunks.push(`diff --git a/${rel} b/${rel}\nnew file (too large to inline: ${info.size} bytes)`);
+      } else if (info.exists) {
+        chunks.push(buildSimpleUnifiedDiff(rel, null, info.text));
+      }
+    }
+  } else {
+    const backupRoot = path.join(checkpointsDir, sessionId, 'files');
+    for (const rel of selected) {
+      const before = readTextPreview(path.join(backupRoot, rel));
+      const after = readTextPreview(path.join(targetCwd, rel));
+      if (before.binary || after.binary) {
+        chunks.push(`diff --git a/${rel} b/${rel}\nBinary files differ`);
+        continue;
+      }
+      if (before.tooLarge || after.tooLarge) {
+        chunks.push(`diff --git a/${rel} b/${rel}\nFile too large to inline diff`);
+        continue;
+      }
+      const d = buildSimpleUnifiedDiff(rel, before.exists ? before.text : null, after.exists ? after.text : null);
+      if (d) chunks.push(d);
+    }
+  }
+
+  let combined = chunks.filter(Boolean).join('\n\n');
+  let truncated = false;
+  if (combined.length > maxChars) {
+    combined = `${combined.slice(0, maxChars)}\n\n... [diff truncated at ${maxChars} chars; pass specific files[] to inspect more]`;
+    truncated = true;
+  }
+
+  return {
+    available: true,
+    kind: changes.kind,
+    cwd: targetCwd,
+    files: selected,
+    diff: combined,
+    truncated,
+  };
+}
+
+function restoreGitTrackedFiles(gitRoot, baseRef, repoPaths) {
+  if (repoPaths.length === 0) return;
+  try {
+    // `git restore --worktree` restores working tree without polluting staging index
+    runGit(gitRoot, ['restore', `--source=${baseRef}`, '--worktree', '--', ...repoPaths]);
+  } catch {
+    // Fallback for older Git versions (< 2.23)
+    runGit(gitRoot, ['checkout', baseRef, '--', ...repoPaths]);
+    try {
+      runGit(gitRoot, ['reset', 'HEAD', '--', ...repoPaths]);
+    } catch {
+      // ignore if HEAD doesn't exist yet
+    }
+  }
+}
+
+/**
+ * Roll back a task's working directory (or specific `files[]`) to its pre-task checkpoint.
  * Only called on explicit user or tool request.
  */
-export function rollbackCheckpoint(sessionId, checkpointsDir) {
+export function rollbackCheckpoint(sessionId, checkpointsDir, options = {}) {
   const meta = loadCheckpointMeta(sessionId, checkpointsDir);
   if (!meta) {
     throw Object.assign(new Error(`No checkpoint found for session "${sessionId}"`), { statusCode: 404 });
@@ -376,46 +684,94 @@ export function rollbackCheckpoint(sessionId, checkpointsDir) {
     throw Object.assign(new Error(`Checkpoint directory no longer exists: ${cwd}`), { statusCode: 404 });
   }
 
+  const rawFiles = Array.isArray(options?.files) ? options.files : [];
+  const requestedFiles = rawFiles.map(normalizeRelPath).filter(Boolean);
+  for (const f of requestedFiles) {
+    if (!isSafeRelativePath(f)) {
+      throw Object.assign(new Error(`Invalid relative file path for rollback: "${f}"`), { statusCode: 400 });
+    }
+  }
+  const selective = requestedFiles.length > 0;
+  const filterSet = selective ? new Set(requestedFiles) : null;
+
   const changesBefore = computeChanges(cwd, sessionId, checkpointsDir);
 
   if (meta.kind === 'git') {
     if (!meta.baseRef) {
       throw Object.assign(new Error('Git checkpoint has no base commit to restore from'), { statusCode: 400 });
     }
-    // Restore all tracked files from baseRef tree without altering branch/HEAD history
-    runGit(cwd, ['checkout', meta.baseRef, '--', '.']);
+    const gitRoot = meta.gitRoot || getGitTopLevel(cwd);
+    const relPrefix = typeof meta.relPrefix === 'string'
+      ? meta.relPrefix
+      : normalizeRelPath(path.relative(gitRoot, path.resolve(cwd)));
+    const pathspec = relPrefix || '.';
+    const trackedAtBase = listTrackedFilesAtRef(gitRoot, meta.baseRef, pathspec);
 
-    // Remove newly created untracked files that did not exist before the task
-    const preSet = new Set(meta.preUntracked || []);
-    let curUntracked = [];
-    try {
-      const u = runGit(cwd, ['ls-files', '--others', '--exclude-standard']);
-      curUntracked = u ? u.split(/\r?\n/).filter(Boolean) : [];
-    } catch {
-      curUntracked = [];
+    const targetModifiedOrDeleted = [...changesBefore.modified, ...changesBefore.deleted]
+      .filter((f) => !filterSet || filterSet.has(f));
+    const targetAdded = [...changesBefore.added]
+      .filter((f) => !filterSet || filterSet.has(f));
+
+    // Also handle any explicitly requested file that existed at baseRef
+    const toRestoreRepoPaths = [];
+    for (const rel of targetModifiedOrDeleted) {
+      const repoPath = toRepoRelative(rel, relPrefix);
+      if (trackedAtBase.has(repoPath)) toRestoreRepoPaths.push(repoPath);
     }
-    const removedUntracked = [];
-    for (const rel of curUntracked) {
-      if (!preSet.has(rel)) {
-        const full = path.join(cwd, rel);
-        try {
-          fs.rmSync(full, { recursive: true, force: true });
-          removedUntracked.push(rel);
-        } catch {
-          // ignore
+    if (selective) {
+      for (const rel of requestedFiles) {
+        const repoPath = toRepoRelative(rel, relPrefix);
+        if (trackedAtBase.has(repoPath) && !toRestoreRepoPaths.includes(repoPath)) {
+          toRestoreRepoPaths.push(repoPath);
         }
       }
     }
 
-    meta.rolledBackAt = new Date().toISOString();
+    if (toRestoreRepoPaths.length > 0) {
+      restoreGitTrackedFiles(gitRoot, meta.baseRef, toRestoreRepoPaths);
+    } else if (!selective && (changesBefore.modified.length > 0 || changesBefore.deleted.length > 0)) {
+      restoreGitTrackedFiles(gitRoot, meta.baseRef, [pathspec]);
+    }
+
+    // Remove newly created files (both untracked AND newly staged files not in baseRef)
+    const preSet = new Set((meta.preUntracked || []).map(normalizeRelPath));
+    const removedNewFiles = [];
+    for (const rel of targetAdded) {
+      if (preSet.has(rel)) continue;
+      const repoPath = toRepoRelative(rel, relPrefix);
+      if (trackedAtBase.has(repoPath)) continue;
+      // If DSH staged the newly added file, unstage it first
+      try {
+        runGit(gitRoot, ['reset', 'HEAD', '--', repoPath]);
+      } catch {
+        // ignore if not staged
+      }
+      const full = path.join(cwd, rel);
+      try {
+        if (fs.existsSync(full)) {
+          fs.rmSync(full, { recursive: true, force: true });
+          removedNewFiles.push(rel);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!selective) {
+      meta.rolledBackAt = new Date().toISOString();
+    } else {
+      meta.lastSelectiveRollbackAt = new Date().toISOString();
+    }
     fs.writeFileSync(path.join(checkpointsDir, sessionId, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
     return {
       ok: true,
       kind: 'git',
+      selective,
       cwd,
       restoredFrom: meta.baseRef.slice(0, 12),
-      revertedFiles: changesBefore.modified.length + changesBefore.deleted.length,
-      removedNewFiles: removedUntracked.length,
+      revertedFiles: toRestoreRepoPaths.length,
+      removedNewFiles: removedNewFiles.length,
+      filesAffected: [...toRestoreRepoPaths.map((rp) => toCwdRelative(rp, relPrefix) || rp), ...removedNewFiles],
     };
   }
 
@@ -423,39 +779,166 @@ export function rollbackCheckpoint(sessionId, checkpointsDir) {
     const backupRoot = path.join(checkpointsDir, sessionId, 'files');
     let restoredCount = 0;
     let removedCount = 0;
+    const skippedUnbacked = [];
+    const filesAffected = [];
 
-    // 1. Delete files newly added since checkpoint
-    for (const rel of changesBefore.added) {
+    const targetAdded = changesBefore.added.filter((f) => !filterSet || filterSet.has(f));
+    const targetRestore = [...changesBefore.modified, ...changesBefore.deleted]
+      .filter((f) => !filterSet || filterSet.has(f));
+
+    for (const rel of targetAdded) {
       const full = path.join(cwd, rel);
       try {
         fs.rmSync(full, { recursive: true, force: true });
         removedCount += 1;
+        filesAffected.push(rel);
       } catch {
         // ignore
       }
     }
 
-    // 2. Restore modified and deleted files from backup
-    for (const rel of [...changesBefore.modified, ...changesBefore.deleted]) {
+    for (const rel of targetRestore) {
       const src = path.join(backupRoot, rel);
       const dst = path.join(cwd, rel);
       if (fs.existsSync(src)) {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(src, dst);
         restoredCount += 1;
+        filesAffected.push(rel);
+      } else {
+        skippedUnbacked.push(rel);
       }
     }
 
-    meta.rolledBackAt = new Date().toISOString();
+    if (!selective) {
+      meta.rolledBackAt = new Date().toISOString();
+    } else {
+      meta.lastSelectiveRollbackAt = new Date().toISOString();
+    }
     fs.writeFileSync(path.join(checkpointsDir, sessionId, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
     return {
       ok: true,
       kind: 'snapshot',
+      selective,
       cwd,
+      backupComplete: meta.backupComplete !== false,
       restoredFiles: restoredCount,
       removedNewFiles: removedCount,
+      skippedUnbacked,
+      filesAffected,
     };
   }
 
   throw Object.assign(new Error(`Unsupported checkpoint kind: ${meta.kind}`), { statusCode: 400 });
+}
+
+function computeDirSize(dirPath) {
+  let total = 0;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const ent of entries) {
+      const full = path.join(dirPath, ent.name);
+      if (ent.isDirectory()) {
+        total += computeDirSize(full);
+      } else if (ent.isFile()) {
+        try { total += fs.statSync(full).size; } catch { /* ignore */ }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return total;
+}
+
+export function deleteCheckpoint(sessionId, checkpointsDir) {
+  if (!sessionId || !checkpointsDir) return false;
+  const cpDir = path.join(checkpointsDir, sessionId);
+  if (!fs.existsSync(cpDir)) return false;
+  try {
+    fs.rmSync(cpDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getCheckpointsDiskUsage(checkpointsDir) {
+  if (!checkpointsDir || !fs.existsSync(checkpointsDir)) {
+    return { count: 0, totalBytes: 0, totalMb: 0, items: [] };
+  }
+  const items = [];
+  let totalBytes = 0;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(checkpointsDir, { withFileTypes: true });
+  } catch {
+    return { count: 0, totalBytes: 0, totalMb: 0, items: [] };
+  }
+
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const cpDir = path.join(checkpointsDir, ent.name);
+    const bytes = computeDirSize(cpDir);
+    const meta = loadCheckpointMeta(ent.name, checkpointsDir);
+    let mtimeMs = 0;
+    try { mtimeMs = fs.statSync(cpDir).mtimeMs; } catch { /* ignore */ }
+    const createdAt = meta?.createdAt || new Date(mtimeMs || Date.now()).toISOString();
+    totalBytes += bytes;
+    items.push({
+      sessionId: ent.name,
+      kind: meta?.kind || 'unknown',
+      cwd: meta?.cwd || '',
+      createdAt,
+      bytes,
+    });
+  }
+
+  items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return {
+    count: items.length,
+    totalBytes,
+    totalMb: Math.round((totalBytes / (1024 * 1024)) * 100) / 100,
+    items,
+  };
+}
+
+/**
+ * Automatically garbage-collect old checkpoints exceeding `maxCount` or `maxTotalMb`.
+ * Never removes checkpoints belonging to `keepSessionIds` (running / active tasks).
+ */
+export function gcCheckpoints(checkpointsDir, { maxCount = 20, maxTotalMb = 200, keepSessionIds = [] } = {}) {
+  const usage = getCheckpointsDiskUsage(checkpointsDir);
+  const keepSet = new Set(keepSessionIds || []);
+  const maxBytes = Math.max(1, Number(maxTotalMb) || 200) * 1024 * 1024;
+  const limitCount = Math.max(0, Number(maxCount) || 20);
+
+  let remainingCount = usage.count;
+  let remainingBytes = usage.totalBytes;
+  let removedCount = 0;
+  let freedBytes = 0;
+  const removedSessionIds = [];
+
+  // Oldest first
+  const oldestFirst = [...usage.items].reverse();
+  for (const item of oldestFirst) {
+    if (remainingCount <= limitCount && remainingBytes <= maxBytes) break;
+    if (keepSet.has(item.sessionId)) continue;
+    if (deleteCheckpoint(item.sessionId, checkpointsDir)) {
+      removedCount += 1;
+      freedBytes += item.bytes;
+      remainingCount -= 1;
+      remainingBytes = Math.max(0, remainingBytes - item.bytes);
+      removedSessionIds.push(item.sessionId);
+    }
+  }
+
+  return {
+    removedCount,
+    freedBytes,
+    freedMb: Math.round((freedBytes / (1024 * 1024)) * 100) / 100,
+    remainingCount,
+    remainingBytes,
+    remainingMb: Math.round((remainingBytes / (1024 * 1024)) * 100) / 100,
+    removedSessionIds,
+  };
 }

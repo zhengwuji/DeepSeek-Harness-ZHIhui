@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -58,7 +59,7 @@ function checkConfigured(def) {
   try {
     const raw = fs.readFileSync(def.configPath, 'utf8');
     if (def.kind === 'toml-codex') {
-      return /\[mcp_servers\.["']?dsh-commander["']?\]/i.test(raw);
+      return /^\s*\[mcp_servers\.["']?dsh-commander["']?\]\s*(?:#.*)?$/im.test(raw);
     }
     const parsed = JSON.parse(raw);
     if (def.kind === 'antigravity-plugin') {
@@ -71,6 +72,7 @@ function checkConfigured(def) {
 }
 
 export function detectExternalClients(homeDir = os.homedir(), mcpServerPath = resolveMcpServerPath()) {
+  const serverExists = Boolean(mcpServerPath && fs.existsSync(mcpServerPath));
   return getClientDefs(homeDir).map((def) => {
     const dirExists = fs.existsSync(def.dirPath);
     const configExists = fs.existsSync(def.configPath);
@@ -84,6 +86,7 @@ export function detectExternalClients(homeDir = os.homedir(), mcpServerPath = re
       configured,
       writable: def.writable,
       mcpServerPath,
+      serverExists,
     };
   });
 }
@@ -96,6 +99,62 @@ function backupIfExists(filePath) {
   return backupPath;
 }
 
+function atomicWriteText(filePath, content) {
+  const uniq = `${process.pid}.${Date.now()}.${randomBytes(3).toString('hex')}`;
+  const tmp = `${filePath}.${uniq}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  try {
+    fs.renameSync(tmp, filePath);
+  } catch {
+    fs.writeFileSync(filePath, content, 'utf8');
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Safely replace or append `[mcp_servers.dsh-commander]` section in a TOML file
+ * without clobbering sub-tables (`[mcp_servers.dsh-commander.env]`) or unrelated sections.
+ */
+export function upsertCodexTomlSection(existingText, normalizedServer) {
+  const blockLines = [
+    '[mcp_servers.dsh-commander]',
+    'command = "node"',
+    `args = ["${normalizedServer}"]`,
+  ];
+  const lines = existingText ? existingText.split(/\r?\n/) : [];
+  const headerRe = /^\s*\[mcp_servers\.["']?dsh-commander["']?\]\s*(?:#.*)?$/i;
+  const anyTableRe = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
+
+  let startIdx = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (headerRe.test(lines[i])) {
+      startIdx = i;
+      break;
+    }
+  }
+
+  if (startIdx >= 0) {
+    let endIdx = lines.length;
+    for (let i = startIdx + 1; i < lines.length; i += 1) {
+      if (anyTableRe.test(lines[i])) {
+        endIdx = i;
+        break;
+      }
+    }
+    const updated = [
+      ...lines.slice(0, startIdx),
+      ...blockLines,
+      ...(endIdx < lines.length ? [''] : []),
+      ...lines.slice(endIdx),
+    ];
+    return `${updated.join('\n').trimEnd()}\n`;
+  }
+
+  const trimmed = existingText.trimEnd();
+  const sep = trimmed.length > 0 ? '\n\n' : '';
+  return `${trimmed}${sep}${blockLines.join('\n')}\n`;
+}
+
 export function installExternalClientMcp(clientId, homeDir = os.homedir(), mcpServerPath = resolveMcpServerPath()) {
   const def = getClientDefs(homeDir).find((c) => c.id === clientId);
   if (!def) {
@@ -105,6 +164,7 @@ export function installExternalClientMcp(clientId, homeDir = os.homedir(), mcpSe
     throw Object.assign(new Error(`${def.name} 由插件目录自动管理，无需重复写入。`), { statusCode: 400 });
   }
 
+  const serverExists = Boolean(mcpServerPath && fs.existsSync(mcpServerPath));
   const normalizedServer = mcpServerPath.replace(/\\/g, '/');
   fs.mkdirSync(path.dirname(def.configPath), { recursive: true });
   const backupPath = backupIfExists(def.configPath);
@@ -127,9 +187,7 @@ export function installExternalClientMcp(clientId, homeDir = os.homedir(), mcpSe
       command: 'node',
       args: [normalizedServer],
     };
-    const tmp = `${def.configPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, def.configPath);
+    atomicWriteText(def.configPath, JSON.stringify(data, null, 2) + '\n');
     return {
       ok: true,
       clientId: def.id,
@@ -137,27 +195,15 @@ export function installExternalClientMcp(clientId, homeDir = os.homedir(), mcpSe
       configPath: def.configPath,
       backupPath,
       configured: true,
+      serverExists,
+      warning: serverExists ? '' : `注意：${mcpServerPath} 当前不存在，请先运行 node scripts/install-all.mjs --antigravity-only`,
     };
   }
 
   if (def.kind === 'toml-codex') {
-    let existing = fs.existsSync(def.configPath) ? fs.readFileSync(def.configPath, 'utf8') : '';
-    const block = [
-      '[mcp_servers.dsh-commander]',
-      'command = "node"',
-      `args = ["${normalizedServer}"]`,
-    ].join('\n');
-
-    const sectionRe = /\[mcp_servers\.["']?dsh-commander["']?\][\s\S]*?(?=\r?\n\[|$)/i;
-    if (sectionRe.test(existing)) {
-      existing = existing.replace(sectionRe, block);
-    } else {
-      const sep = existing.trim().length > 0 ? '\n\n' : '';
-      existing = `${existing.trimEnd()}${sep}${block}\n`;
-    }
-    const tmp = `${def.configPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, existing, 'utf8');
-    fs.renameSync(tmp, def.configPath);
+    const existing = fs.existsSync(def.configPath) ? fs.readFileSync(def.configPath, 'utf8') : '';
+    const updated = upsertCodexTomlSection(existing, normalizedServer);
+    atomicWriteText(def.configPath, updated);
     return {
       ok: true,
       clientId: def.id,
@@ -165,6 +211,8 @@ export function installExternalClientMcp(clientId, homeDir = os.homedir(), mcpSe
       configPath: def.configPath,
       backupPath,
       configured: true,
+      serverExists,
+      warning: serverExists ? '' : `注意：${mcpServerPath} 当前不存在，请先运行 node scripts/install-all.mjs --antigravity-only`,
     };
   }
 

@@ -3,9 +3,8 @@ import { timingSafeEqual } from 'node:crypto';
 import { detectExternalClients, installExternalClientMcp } from './client-installer.js';
 import { DEFAULT_PORT, PLUGIN_ID, PLUGIN_VERSION } from './store.js';
 
-const MAX_BODY_BYTES = 25 * 1024 * 1024;
-
 function sendJson(res, status, payload) {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -21,18 +20,18 @@ function readJsonBody(req) {
     let total = 0;
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        reject(Object.assign(new Error('Request body too large (max 25MB)'), { statusCode: 413 }));
+      if (total > 20 * 1024 * 1024) {
+        reject(Object.assign(new Error('Request body too large (max 20MB)'), { statusCode: 413 }));
         req.destroy();
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (chunks.length === 0) return resolve({});
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
       try {
-        const text = Buffer.concat(chunks).toString('utf8').trim();
-        resolve(text ? JSON.parse(text) : {});
+        resolve(JSON.parse(raw));
       } catch {
         reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
       }
@@ -43,10 +42,10 @@ function readJsonBody(req) {
 
 function isTokenValid(expected, header) {
   if (!header || typeof header !== 'string') return false;
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  if (!match) return false;
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  if (!m) return false;
   const a = Buffer.from(expected, 'utf8');
-  const b = Buffer.from(match[1].trim(), 'utf8');
+  const b = Buffer.from(m[1].trim(), 'utf8');
   if (a.length !== b.length) return false;
   return timingSafeEqual(a, b);
 }
@@ -67,6 +66,10 @@ export class CommanderBridgeServer {
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
+    // Disable Node's default 300s request timeout so long wait / verify / batch calls never get dropped mid-flight
+    server.requestTimeout = 0;
+    server.headersTimeout = 60000;
+    server.keepAliveTimeout = 65000;
 
     const listenOn = (port) => new Promise((resolve, reject) => {
       const onError = (err) => {
@@ -111,7 +114,45 @@ export class CommanderBridgeServer {
     });
   }
 
+  handleSseStream(req, res, sessionId) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(`event: connected\ndata: ${JSON.stringify({ sessionId, time: new Date().toISOString() })}\n\n`);
+
+    const unsubscribe = this.adapter.subscribeSessionEvents(
+      sessionId,
+      (ev) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(`event: ${ev.type || 'activity'}\ndata: ${JSON.stringify(ev)}\n\n`);
+      },
+      { replay: 20 },
+    );
+
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.write(': ping\n\n');
+    }, 15000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+    res.on('close', cleanup);
+  }
+
   async handleRequest(req, res) {
+    const reqAbort = new AbortController();
+    // Note: in Node 18+, `req.on('close')` fires right after the POST body finishes reading;
+    // listen on `res.on('close')` so we ONLY abort when the client disconnects before response ends.
+    res.on('close', () => {
+      if (!res.writableEnded) reqAbort.abort();
+    });
+
     try {
       const method = (req.method || 'GET').toUpperCase();
       const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -123,6 +164,7 @@ export class CommanderBridgeServer {
 
       if (method === 'GET' && pathname === '/v1/health') {
         const tasks = await this.adapter.listTasksWithLiveStatus();
+        const includeTasks = url.searchParams.get('includeTasks') === '1';
         return sendJson(res, 200, {
           ok: true,
           plugin: PLUGIN_ID,
@@ -138,11 +180,14 @@ export class CommanderBridgeServer {
           autoFallbackEnabled: this.store.config.autoFallbackEnabled,
           fallbackModels: this.store.config.fallbackModels,
           favoriteModels: this.store.config.favoriteModels,
+          modelHealth: this.adapter.getModelHealth(),
           autoCheckpoint: this.store.config.autoCheckpoint,
+          checkpoints: this.adapter.getCheckpointsStatus(),
           autoContinueEnabled: this.store.config.autoContinueEnabled,
           maxAutoContinues: this.store.config.maxAutoContinues,
           autoVerifyEnabled: this.store.config.autoVerifyEnabled,
           defaultVerifyCommand: this.store.config.defaultVerifyCommand,
+          verifyTimeoutSec: this.store.config.verifyTimeoutSec,
           budgetGuard: {
             enabled: this.store.config.budgetGuardEnabled,
             maxTaskTokens: this.store.config.maxTaskTokens,
@@ -151,11 +196,18 @@ export class CommanderBridgeServer {
           },
           concurrency: this.adapter.getConcurrencyStatus(),
           desktopNotificationsEnabled: this.store.config.desktopNotificationsEnabled,
+          notifySound: this.store.config.notifySound,
           stallThresholdSec: this.store.config.stallThresholdSec,
           permissionPreset: this.adapter.resolveBestPermissionPreset(this.store.config.permissionPreset),
+          unmatchedWorkspacePolicy: this.store.config.unmatchedWorkspacePolicy,
+          autoTitleEnabled: this.store.config.autoTitleEnabled,
+          autoTitlePrefix: this.store.config.autoTitlePrefix,
+          workspaceProfilesCount: (this.store.config.workspaceProfiles || []).length,
           workspaceCount: this.adapter.listWorkspaces().length,
           runningTasks: tasks.filter((t) => t.status === 'running').length,
+          pendingApprovalTasks: tasks.filter((t) => t.status === 'input-required').length,
           stalledTasks: tasks.filter((t) => t.isStalled).length,
+          ...(includeTasks ? { tasks: tasks.slice(0, 15) } : {}),
           workflowPrompt: this.store.config.commanderWorkflowPrompt,
           workerDeliveryPrompt: this.store.config.workerDeliveryPrompt,
           autoAttachWorkerPrompt: this.store.config.autoAttachWorkerPrompt,
@@ -180,7 +232,85 @@ export class CommanderBridgeServer {
           ok: true,
           stats: this.store.getStatsSummary(),
           concurrency: this.adapter.getConcurrencyStatus(),
+          modelHealth: this.adapter.getModelHealth(),
+          checkpoints: this.adapter.getCheckpointsStatus(),
         });
+      }
+
+      if (method === 'GET' && pathname === '/v1/model-health') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...this.adapter.getModelHealth(),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/v1/model-health/reset') {
+        const body = await readJsonBody(req);
+        const result = this.adapter.resetModelHealth(body.modelKey || '');
+        return sendJson(res, 200, {
+          ok: true,
+          ...result,
+          modelHealth: this.adapter.getModelHealth(),
+        });
+      }
+
+      if (method === 'GET' && pathname === '/v1/checkpoints') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...this.adapter.getCheckpointsStatus(),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/v1/checkpoints/gc') {
+        const body = await readJsonBody(req);
+        const result = this.adapter.runCheckpointsGc(body);
+        return sendJson(res, 200, {
+          ok: true,
+          ...result,
+          checkpoints: this.adapter.getCheckpointsStatus(),
+        });
+      }
+
+      if (method === 'GET' && pathname === '/v1/profiles') {
+        return sendJson(res, 200, {
+          ok: true,
+          profiles: this.store.config.workspaceProfiles || [],
+        });
+      }
+
+      if (method === 'POST' && pathname === '/v1/profiles') {
+        const body = await readJsonBody(req);
+        const action = body.action || 'replace';
+        let nextProfiles = [...(this.store.config.workspaceProfiles || [])];
+        if (action === 'replace' && Array.isArray(body.profiles)) {
+          nextProfiles = body.profiles;
+        } else if (action === 'upsert' && body.profile) {
+          const idx = nextProfiles.findIndex((p) => p.id && p.id === body.profile.id);
+          if (idx >= 0) nextProfiles[idx] = { ...nextProfiles[idx], ...body.profile };
+          else nextProfiles.push(body.profile);
+        } else if (action === 'delete' && body.id) {
+          nextProfiles = nextProfiles.filter((p) => p.id !== body.id);
+        } else {
+          return sendJson(res, 400, { ok: false, error: 'Invalid profiles request; pass { profiles: [...] } or { action: "upsert"|"delete", ... }' });
+        }
+        const config = this.store.saveConfig({ workspaceProfiles: nextProfiles });
+        return sendJson(res, 200, {
+          ok: true,
+          profiles: config.workspaceProfiles,
+        });
+      }
+
+      if (method === 'GET' && pathname === '/v1/worktrees') {
+        return sendJson(res, 200, {
+          ok: true,
+          worktrees: this.adapter.listWorktrees(),
+        });
+      }
+
+      if (method === 'POST' && pathname === '/v1/worktree/cleanup') {
+        const body = await readJsonBody(req);
+        const result = this.adapter.cleanupWorktree(body);
+        return sendJson(res, 200, { ok: true, ...result });
       }
 
       if (method === 'GET' && pathname === '/v1/clients') {
@@ -222,7 +352,7 @@ export class CommanderBridgeServer {
 
       if (method === 'POST' && pathname === '/v1/dispatch') {
         const body = await readJsonBody(req);
-        const result = await this.adapter.dispatchTask(body);
+        const result = await this.adapter.dispatchTask(body, reqAbort.signal);
         return sendJson(res, 200, { ok: true, ...result });
       }
 
@@ -237,7 +367,7 @@ export class CommanderBridgeServer {
         if (!body.sessionId) {
           return sendJson(res, 400, { ok: false, error: 'sessionId is required for followup' });
         }
-        const result = await this.adapter.dispatchTask(body);
+        const result = await this.adapter.dispatchTask(body, reqAbort.signal);
         return sendJson(res, 200, { ok: true, ...result });
       }
 
@@ -251,10 +381,20 @@ export class CommanderBridgeServer {
         });
       }
 
-      const sessionMatch = pathname.match(/^\/v1\/session\/([^/]+)\/(status|wait|messages|cancel|changes|rollback|switch-model|nudge|verify)$/);
+      const sessionMatch = pathname.match(/^\/v1\/session\/([^/]+)\/(status|wait|messages|cancel|changes|diff|rollback|switch-model|nudge|verify|delete|respond|logs|stream)$/);
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2];
+
+        if (method === 'GET' && action === 'stream') {
+          this.handleSseStream(req, res, sessionId);
+          return;
+        }
+
+        if (method === 'GET' && action === 'logs') {
+          const limit = Number(url.searchParams.get('limit') || '40');
+          return sendJson(res, 200, { ok: true, sessionId, logs: this.adapter.getSessionLogs(sessionId, limit) });
+        }
 
         if (method === 'GET' && action === 'status') {
           const state = await this.adapter.readSessionState(sessionId);
@@ -263,7 +403,7 @@ export class CommanderBridgeServer {
 
         if (method === 'POST' && action === 'wait') {
           const body = await readJsonBody(req);
-          const result = await this.adapter.waitForSession(sessionId, body);
+          const result = await this.adapter.waitForSession(sessionId, { ...body, signal: reqAbort.signal });
           return sendJson(res, 200, { ok: true, ...result });
         }
 
@@ -283,8 +423,25 @@ export class CommanderBridgeServer {
           return sendJson(res, 200, { ok: true, ...result });
         }
 
+        if (method === 'GET' && action === 'diff') {
+          const rawFiles = url.searchParams.get('files') || '';
+          const files = rawFiles ? rawFiles.split(',').map((s) => s.trim()).filter(Boolean) : [];
+          const maxChars = Number(url.searchParams.get('maxChars') || '16000');
+          const result = this.adapter.getTaskDiff(sessionId, { files, maxChars });
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+
         if (method === 'POST' && action === 'rollback') {
-          const result = this.adapter.rollbackTask(sessionId);
+          const body = await readJsonBody(req);
+          const result = this.adapter.rollbackTask(sessionId, {
+            files: Array.isArray(body?.files) ? body.files : [],
+          });
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+
+        if (method === 'POST' && action === 'respond') {
+          const body = await readJsonBody(req);
+          const result = await this.adapter.respondInput(sessionId, body);
           return sendJson(res, 200, { ok: true, ...result });
         }
 
@@ -303,6 +460,11 @@ export class CommanderBridgeServer {
         if (method === 'POST' && action === 'verify') {
           const body = await readJsonBody(req);
           const result = await this.adapter.verifyTask(sessionId, body.verifyCommand);
+          return sendJson(res, 200, { ok: true, ...result });
+        }
+
+        if (method === 'POST' && action === 'delete') {
+          const result = await this.adapter.deleteSession(sessionId);
           return sendJson(res, 200, { ok: true, ...result });
         }
       }

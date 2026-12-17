@@ -4,19 +4,20 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '2.2.0';
+export const PLUGIN_VERSION = '2.4.0';
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
 export const MAX_FALLBACK_MODELS = 3;
 export const MAX_FAVORITE_MODELS = 8;
+export const MAX_WORKSPACE_PROFILES = 50;
 
 export const DEFAULT_COMMANDER_WORKFLOW_PROMPT = [
   '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】',
   '1. 尊重用户预选模型：派单前先调用 dsh_status 确认 DSH 在线及用户手动选好的接单模型与角色模型；调用 dsh_dispatch_task 时不要随意覆盖 provider/model（可按需传 role: coding/vision/reasoning）。',
   '2. 清晰派单并防打扰用户桌面：整理明确的目标、项目目录、技术约束与验收标准（如有参考截图用 images 透传，如有构建/单测命令用 verifyCommand 走自动验收门禁），派发给 DSH 执行并明确要求无头/命令行/后台接口自测，严禁抢占用户鼠标、键盘或正常使用中的窗口焦点。',
-  '3. 全程盯紧防中途偷停：开启自动续推监工（autoContinue）；若 DSH 单轮超时仍在跑就立刻继续 dsh_wait_session；若 DSH 没做完就提前停步或反问“是否继续”，必须第一时间发 dsh_followup_task 或 dsh_nudge_session 催它做完，绝不搁置。',
-  '4. 独立审核与无打扰实测：DSH 全部做完后，结合 verifyResult、dsh_get_changes 改动摘要与 dsh_get_session 记录亲自审查产出代码并运行真实无打扰实测，严禁未经检查直接转交半成品。',
-  '5. 不对就打回返工：发现 Bug、报错、遗漏或未达预期时，列出具体问题清单与复现证据，通过 dsh_followup_task 打回让 DSH 继续修改并复审（建议最多 2–3 轮；若改乱可用 dsh_rollback_task 回滚到检查点）。',
+  '3. 全程盯紧防中途偷停与卡审批：开启自动续推监工（autoContinue）；若 DSH 单轮超时仍在跑就立刻继续 dsh_wait_session；若遇 input-required 等待审批/提问可用 dsh_respond_input 远程批复；若提前停步或反问“是否继续”，立即发 dsh_followup_task 或 dsh_nudge_session 催完。',
+  '4. 独立审核与无打扰实测：DSH 全部做完后，结合 verifyResult、dsh_get_changes / dsh_get_diff 改动补丁与 dsh_get_session 记录亲自审查产出代码并运行真实无打扰实测，严禁未经检查直接转交半成品。',
+  '5. 不对就打回返工：发现 Bug、报错、遗漏或未达预期时，列出具体问题清单与复现证据，通过 dsh_followup_task 打回让 DSH 继续修改并复审（建议最多 2–3 轮；若局部改乱可用 dsh_rollback_task 支持单文件或全量回滚到检查点）。',
   '6. 实在没办法再亲自兜底：只有当 DSH 多轮修改仍无法解决关键难题、触发预算熔断或陷入死循环时，才由指挥端 AI 亲自出手修复完善并重测。',
   '7. 全部测通后再交付：确保最终产品完整可用、无报错且符合需求后，再向用户交付成品并简明汇报实测结果。',
 ].join('\n');
@@ -76,6 +77,66 @@ function sanitizeFavoriteEntry(f, idx) {
   return { id, label, ...base };
 }
 
+function sanitizeModelPricing(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, val] of Object.entries(raw)) {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey || !val || typeof val !== 'object') continue;
+    const inputPerM = Number(val.inputPerM);
+    const outputPerM = Number(val.outputPerM);
+    if (!Number.isFinite(inputPerM) && !Number.isFinite(outputPerM)) continue;
+    out[cleanKey] = {
+      inputPerM: Number.isFinite(inputPerM) && inputPerM >= 0 ? Math.round(inputPerM * 10000) / 10000 : 0,
+      outputPerM: Number.isFinite(outputPerM) && outputPerM >= 0 ? Math.round(outputPerM * 10000) / 10000 : 0,
+    };
+  }
+  return out;
+}
+
+function normalizePathForMatch(p) {
+  if (!p || typeof p !== 'string') return '';
+  return path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+export function sanitizeWorkspaceProfile(raw, idx = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const workspaceId = typeof raw.workspaceId === 'string' ? raw.workspaceId.trim() : '';
+  const matchCwd = typeof raw.matchCwd === 'string' ? raw.matchCwd.trim() : '';
+  if (!workspaceId && !matchCwd) return null;
+  const id = typeof raw.id === 'string' && raw.id.trim()
+    ? raw.id.trim().slice(0, 64)
+    : `prof_${idx}_${Date.now().toString(36)}`;
+  const name = typeof raw.name === 'string' && raw.name.trim()
+    ? raw.name.trim().slice(0, 48)
+    : (matchCwd ? path.basename(matchCwd) : workspaceId);
+
+  const parseOptionalInt = (val, min, max, sentinel) => {
+    if (val === undefined || val === null || val === '') return sentinel;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n === sentinel || (sentinel < 0 && n < 0)) return sentinel;
+    return clampInt(n, min, max, sentinel);
+  };
+
+  const profile = {
+    id,
+    name,
+    workspaceId,
+    matchCwd,
+    verifyCommand: typeof raw.verifyCommand === 'string' ? raw.verifyCommand.trim().slice(0, 500) : '',
+    verifyTimeoutSec: parseOptionalInt(raw.verifyTimeoutSec, 10, 600, 0),
+    maxVerifyRetries: parseOptionalInt(raw.maxVerifyRetries, 0, 5, -1),
+    permissionPreset: typeof raw.permissionPreset === 'string' ? raw.permissionPreset.trim().slice(0, 64) : '',
+    provider: typeof raw.provider === 'string' ? raw.provider.trim() : '',
+    model: typeof raw.model === 'string' ? raw.model.trim() : '',
+    reasoningEffort: typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim() : '',
+    roleModels: raw.roleModels ? sanitizeRoleModels(raw.roleModels) : null,
+    maxTaskTokens: parseOptionalInt(raw.maxTaskTokens, 0, 50000000, -1),
+    maxTaskDurationMin: parseOptionalInt(raw.maxTaskDurationMin, 0, 480, -1),
+  };
+  return profile;
+}
+
 function clampInt(val, min, max, fallback) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
@@ -105,7 +166,12 @@ export function defaultConfig() {
     autoEscalateOnRetry: true,
     permissionPreset: 'full-access',
     defaultWorkspaceId: '',
+    unmatchedWorkspacePolicy: 'auto-create', // 'auto-create' | 'use-default' | 'ungrouped'
+    autoTitleEnabled: true,
+    autoTitlePrefix: '',
     autoCheckpoint: true,
+    checkpointMaxCount: 20,
+    checkpointMaxTotalMb: 200,
     autoContinueEnabled: true,
     maxAutoContinues: 5,
     autoVerifyEnabled: true,
@@ -116,6 +182,9 @@ export function defaultConfig() {
     maxTaskTokens: 500000,
     maxTaskTurns: 12,
     maxTaskDurationMin: 45,
+    modelCooldownSec: 240,
+    modelPricing: {},
+    workspaceProfiles: [],
     maxConcurrentTasks: 3,
     workspaceSerialLock: true,
     desktopNotificationsEnabled: true,
@@ -132,9 +201,35 @@ export function defaultConfig() {
 function atomicWriteJson(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
+  const uniq = `${process.pid}.${Date.now()}.${randomBytes(3).toString('hex')}`;
+  const tmp = `${filePath}.${uniq}.tmp`;
+  const payload = JSON.stringify(data, null, 2);
+  fs.writeFileSync(tmp, payload, 'utf8');
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+        // Brief busy-wait fallback for transient Windows file lock
+        const until = Date.now() + 15 * (attempt + 1);
+        while (Date.now() < until) { /* spin */ }
+        continue;
+      }
+      break;
+    }
+  }
+  try {
+    // Fallback direct write if Windows AV/indexer holds rename lock
+    fs.writeFileSync(filePath, payload, 'utf8');
+  } catch (writeErr) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw lastErr || writeErr;
+  }
+  try { fs.unlinkSync(tmp); } catch { /* ignore */ }
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -146,6 +241,16 @@ function readJsonSafe(filePath, fallback) {
   } catch {
     return fallback;
   }
+}
+
+export function loadRepoProfile(cwd) {
+  if (!cwd || typeof cwd !== 'string') return null;
+  const file = path.join(cwd, '.dsh-commander.json');
+  if (!fs.existsSync(file)) return null;
+  const raw = readJsonSafe(file, null);
+  if (!raw || typeof raw !== 'object') return null;
+  const sanitized = sanitizeWorkspaceProfile({ ...raw, matchCwd: cwd, id: 'repo_local', name: path.basename(cwd) });
+  return sanitized ? { ...sanitized, source: file } : null;
 }
 
 export class CommanderStore {
@@ -160,6 +265,10 @@ export class CommanderStore {
     this.tasks = this.loadTasks();
     this.metrics = this.loadMetrics();
     this.token = randomBytes(24).toString('hex');
+    this._tasksPersistTimer = null;
+    this._metricsPersistTimer = null;
+    this._tasksDirty = false;
+    this._metricsDirty = false;
   }
 
   loadConfig() {
@@ -171,6 +280,9 @@ export class CommanderStore {
       : [];
     const favorites = Array.isArray(saved.favoriteModels)
       ? saved.favoriteModels.map(sanitizeFavoriteEntry).filter(Boolean).slice(0, MAX_FAVORITE_MODELS)
+      : [];
+    const profiles = Array.isArray(saved.workspaceProfiles)
+      ? saved.workspaceProfiles.map((p, i) => sanitizeWorkspaceProfile(p, i)).filter(Boolean).slice(0, MAX_WORKSPACE_PROFILES)
       : [];
     return {
       ...base,
@@ -188,7 +300,14 @@ export class CommanderStore {
       autoEscalateOnRetry: typeof saved.autoEscalateOnRetry === 'boolean' ? saved.autoEscalateOnRetry : true,
       permissionPreset: typeof saved.permissionPreset === 'string' ? saved.permissionPreset : base.permissionPreset,
       defaultWorkspaceId: typeof saved.defaultWorkspaceId === 'string' ? saved.defaultWorkspaceId : '',
+      unmatchedWorkspacePolicy: ['auto-create', 'use-default', 'ungrouped'].includes(saved.unmatchedWorkspacePolicy)
+        ? saved.unmatchedWorkspacePolicy
+        : 'auto-create',
+      autoTitleEnabled: typeof saved.autoTitleEnabled === 'boolean' ? saved.autoTitleEnabled : true,
+      autoTitlePrefix: typeof saved.autoTitlePrefix === 'string' ? saved.autoTitlePrefix.slice(0, 20) : '',
       autoCheckpoint: typeof saved.autoCheckpoint === 'boolean' ? saved.autoCheckpoint : true,
+      checkpointMaxCount: clampInt(saved.checkpointMaxCount, 1, 200, 20),
+      checkpointMaxTotalMb: clampInt(saved.checkpointMaxTotalMb, 20, 2048, 200),
       autoContinueEnabled: typeof saved.autoContinueEnabled === 'boolean' ? saved.autoContinueEnabled : true,
       maxAutoContinues: clampInt(saved.maxAutoContinues, 0, 20, 5),
       autoVerifyEnabled: typeof saved.autoVerifyEnabled === 'boolean' ? saved.autoVerifyEnabled : true,
@@ -199,6 +318,9 @@ export class CommanderStore {
       maxTaskTokens: clampInt(saved.maxTaskTokens, 0, 50000000, 500000),
       maxTaskTurns: clampInt(saved.maxTaskTurns, 0, 100, 12),
       maxTaskDurationMin: clampInt(saved.maxTaskDurationMin, 0, 480, 45),
+      modelCooldownSec: clampInt(saved.modelCooldownSec, 0, 1800, 240),
+      modelPricing: sanitizeModelPricing(saved.modelPricing),
+      workspaceProfiles: profiles,
       maxConcurrentTasks: clampInt(saved.maxConcurrentTasks, 1, 6, 3),
       workspaceSerialLock: typeof saved.workspaceSerialLock === 'boolean' ? saved.workspaceSerialLock : true,
       desktopNotificationsEnabled: typeof saved.desktopNotificationsEnabled === 'boolean' ? saved.desktopNotificationsEnabled : true,
@@ -238,11 +360,27 @@ export class CommanderStore {
     if (patch?.roleModels && typeof patch.roleModels === 'object') {
       next.roleModels = sanitizeRoleModels({ ...this.config.roleModels, ...patch.roleModels });
     }
+    if (patch?.modelPricing && typeof patch.modelPricing === 'object') {
+      next.modelPricing = sanitizeModelPricing(patch.modelPricing);
+    }
+    if (Array.isArray(patch?.workspaceProfiles)) {
+      next.workspaceProfiles = patch.workspaceProfiles
+        .map((p, i) => sanitizeWorkspaceProfile(p, i))
+        .filter(Boolean)
+        .slice(0, MAX_WORKSPACE_PROFILES);
+    }
     next.autoVisionSwitch = typeof next.autoVisionSwitch === 'boolean' ? next.autoVisionSwitch : this.config.autoVisionSwitch;
     next.autoEscalateOnRetry = typeof next.autoEscalateOnRetry === 'boolean' ? next.autoEscalateOnRetry : this.config.autoEscalateOnRetry;
     next.permissionPreset = typeof next.permissionPreset === 'string' ? next.permissionPreset.trim() : '';
     next.defaultWorkspaceId = typeof next.defaultWorkspaceId === 'string' ? next.defaultWorkspaceId.trim() : '';
+    if (!['auto-create', 'use-default', 'ungrouped'].includes(next.unmatchedWorkspacePolicy)) {
+      next.unmatchedWorkspacePolicy = this.config.unmatchedWorkspacePolicy || 'auto-create';
+    }
+    next.autoTitleEnabled = typeof next.autoTitleEnabled === 'boolean' ? next.autoTitleEnabled : this.config.autoTitleEnabled;
+    next.autoTitlePrefix = typeof next.autoTitlePrefix === 'string' ? next.autoTitlePrefix.trim().slice(0, 20) : '';
     next.autoCheckpoint = typeof next.autoCheckpoint === 'boolean' ? next.autoCheckpoint : this.config.autoCheckpoint;
+    next.checkpointMaxCount = clampInt(next.checkpointMaxCount, 1, 200, this.config.checkpointMaxCount);
+    next.checkpointMaxTotalMb = clampInt(next.checkpointMaxTotalMb, 20, 2048, this.config.checkpointMaxTotalMb);
     next.autoContinueEnabled = typeof next.autoContinueEnabled === 'boolean' ? next.autoContinueEnabled : this.config.autoContinueEnabled;
     next.maxAutoContinues = clampInt(next.maxAutoContinues, 0, 20, this.config.maxAutoContinues);
     next.autoVerifyEnabled = typeof next.autoVerifyEnabled === 'boolean' ? next.autoVerifyEnabled : this.config.autoVerifyEnabled;
@@ -253,6 +391,7 @@ export class CommanderStore {
     next.maxTaskTokens = clampInt(next.maxTaskTokens, 0, 50000000, this.config.maxTaskTokens);
     next.maxTaskTurns = clampInt(next.maxTaskTurns, 0, 100, this.config.maxTaskTurns);
     next.maxTaskDurationMin = clampInt(next.maxTaskDurationMin, 0, 480, this.config.maxTaskDurationMin);
+    next.modelCooldownSec = clampInt(next.modelCooldownSec, 0, 1800, this.config.modelCooldownSec);
     next.maxConcurrentTasks = clampInt(next.maxConcurrentTasks, 1, 6, this.config.maxConcurrentTasks);
     next.workspaceSerialLock = typeof next.workspaceSerialLock === 'boolean' ? next.workspaceSerialLock : this.config.workspaceSerialLock;
     next.desktopNotificationsEnabled = typeof next.desktopNotificationsEnabled === 'boolean'
@@ -277,17 +416,88 @@ export class CommanderStore {
     return this.config;
   }
 
+  /**
+   * Resolve matched project/workspace profile.
+   * Priority: repo-local `.dsh-commander.json` > saved `workspaceProfiles` (by workspaceId or longest cwd prefix).
+   */
+  resolveWorkspaceProfile(cwd, workspaceId = '') {
+    const profiles = Array.isArray(this.config.workspaceProfiles) ? this.config.workspaceProfiles : [];
+    const normCwd = normalizePathForMatch(cwd);
+    let bestConfigProfile = null;
+    let bestScore = -1;
+
+    for (const p of profiles) {
+      if (workspaceId && p.workspaceId && p.workspaceId === workspaceId) {
+        if (10000 > bestScore) {
+          bestScore = 10000;
+          bestConfigProfile = p;
+        }
+      }
+      if (normCwd && p.matchCwd) {
+        const normP = normalizePathForMatch(p.matchCwd);
+        if (normCwd === normP || normCwd.startsWith(`${normP}/`)) {
+          const score = normP.length;
+          if (score > bestScore) {
+            bestScore = score;
+            bestConfigProfile = p;
+          }
+        }
+      }
+    }
+
+    const repoLocal = loadRepoProfile(cwd);
+    if (!bestConfigProfile && !repoLocal) return null;
+    if (bestConfigProfile && !repoLocal) return { ...bestConfigProfile, source: 'config-profile' };
+    if (!bestConfigProfile && repoLocal) return repoLocal;
+
+    // Merge: repo-local overrides config profile where non-empty
+    const merged = { ...bestConfigProfile };
+    for (const k of ['verifyCommand', 'permissionPreset', 'provider', 'model', 'reasoningEffort']) {
+      if (repoLocal[k]) merged[k] = repoLocal[k];
+    }
+    if (repoLocal.verifyTimeoutSec > 0) merged.verifyTimeoutSec = repoLocal.verifyTimeoutSec;
+    if (repoLocal.maxVerifyRetries >= 0) merged.maxVerifyRetries = repoLocal.maxVerifyRetries;
+    if (repoLocal.maxTaskTokens >= 0) merged.maxTaskTokens = repoLocal.maxTaskTokens;
+    if (repoLocal.maxTaskDurationMin >= 0) merged.maxTaskDurationMin = repoLocal.maxTaskDurationMin;
+    if (repoLocal.roleModels) {
+      merged.roleModels = {
+        coding: repoLocal.roleModels.coding || merged.roleModels?.coding || null,
+        vision: repoLocal.roleModels.vision || merged.roleModels?.vision || null,
+        reasoning: repoLocal.roleModels.reasoning || merged.roleModels?.reasoning || null,
+      };
+    }
+    merged.source = `${bestConfigProfile.name} + .dsh-commander.json`;
+    return merged;
+  }
+
   loadTasks() {
     const saved = readJsonSafe(this.tasksPath, null);
     return Array.isArray(saved?.tasks) ? saved.tasks.slice(0, MAX_TASKS) : [];
   }
 
   persistTasks() {
+    if (this._tasksPersistTimer) {
+      clearTimeout(this._tasksPersistTimer);
+      this._tasksPersistTimer = null;
+    }
+    this._tasksDirty = false;
     atomicWriteJson(this.tasksPath, {
-      version: 3,
+      version: 4,
       updatedAt: new Date().toISOString(),
       tasks: this.tasks.slice(0, MAX_TASKS),
     });
+  }
+
+  scheduleTasksPersist(delayMs = 600) {
+    this._tasksDirty = true;
+    if (this._tasksPersistTimer) return;
+    this._tasksPersistTimer = setTimeout(() => {
+      this._tasksPersistTimer = null;
+      if (this._tasksDirty) {
+        try { this.persistTasks(); } catch { /* ignore */ }
+      }
+    }, delayMs);
+    this._tasksPersistTimer.unref?.();
   }
 
   upsertTask(entry) {
@@ -326,14 +536,19 @@ export class CommanderStore {
         ...entry,
       });
     }
+    let evicted = [];
     if (this.tasks.length > MAX_TASKS) {
+      evicted = this.tasks.slice(MAX_TASKS);
       this.tasks.length = MAX_TASKS;
     }
     this.persistTasks();
+    if (evicted.length > 0 && typeof this.onTasksEvicted === 'function') {
+      try { this.onTasksEvicted(evicted); } catch { /* ignore */ }
+    }
     return this.tasks[0];
   }
 
-  touchTaskActivity(sessionId, patch = {}) {
+  touchTaskActivity(sessionId, patch = {}, { persist = false } = {}) {
     const idx = this.tasks.findIndex((t) => t.sessionId === sessionId);
     if (idx < 0) return null;
     const cur = this.tasks[idx];
@@ -344,6 +559,11 @@ export class CommanderStore {
       lastActivityAt: now,
       updatedAt: now,
     };
+    if (persist) {
+      this.persistTasks();
+    } else {
+      this.scheduleTasksPersist(600);
+    }
     return this.tasks[idx];
   }
 
@@ -351,10 +571,34 @@ export class CommanderStore {
     return this.tasks.find((t) => t.sessionId === sessionId) || null;
   }
 
-  clearCompletedTasks() {
-    this.tasks = this.tasks.filter((t) => t.status === 'running' || t.status === 'input-required' || t.status === 'queued');
+  /**
+   * Update non-ordering metadata fields (e.g. changesSummary) in place without reordering
+   * the task list or mutating updatedAt / elapsed duration.
+   */
+  patchTaskInPlace(sessionId, patch = {}) {
+    const idx = this.tasks.findIndex((t) => t.sessionId === sessionId);
+    if (idx < 0) return null;
+    this.tasks[idx] = { ...this.tasks[idx], ...patch };
+    this.scheduleTasksPersist(600);
+    return this.tasks[idx];
+  }
+
+  deleteTask(sessionId) {
+    const idx = this.tasks.findIndex((t) => t.sessionId === sessionId);
+    if (idx < 0) return false;
+    this.tasks.splice(idx, 1);
     this.persistTasks();
-    return this.tasks;
+    return true;
+  }
+
+  clearCompletedTasks() {
+    const removed = this.tasks.filter((t) => !['running', 'input-required', 'queued'].includes(t.status));
+    this.tasks = this.tasks.filter((t) => ['running', 'input-required', 'queued'].includes(t.status));
+    this.persistTasks();
+    if (removed.length > 0 && typeof this.onTasksEvicted === 'function') {
+      try { this.onTasksEvicted(removed); } catch { /* ignore */ }
+    }
+    return { remaining: this.tasks, removed };
   }
 
   loadMetrics() {
@@ -364,12 +608,37 @@ export class CommanderStore {
   }
 
   persistMetrics() {
-    // Keep last 30 days only
+    if (this._metricsPersistTimer) {
+      clearTimeout(this._metricsPersistTimer);
+      this._metricsPersistTimer = null;
+    }
+    this._metricsDirty = false;
     const keys = Object.keys(this.metrics.days).sort();
     while (keys.length > 30) {
       delete this.metrics.days[keys.shift()];
     }
     atomicWriteJson(this.metricsPath, this.metrics);
+  }
+
+  scheduleMetricsPersist(delayMs = 600) {
+    this._metricsDirty = true;
+    if (this._metricsPersistTimer) return;
+    this._metricsPersistTimer = setTimeout(() => {
+      this._metricsPersistTimer = null;
+      if (this._metricsDirty) {
+        try { this.persistMetrics(); } catch { /* ignore */ }
+      }
+    }, delayMs);
+    this._metricsPersistTimer.unref?.();
+  }
+
+  flush() {
+    if (this._tasksDirty) {
+      try { this.persistTasks(); } catch { /* ignore */ }
+    }
+    if (this._metricsDirty) {
+      try { this.persistMetrics(); } catch { /* ignore */ }
+    }
   }
 
   recordMetric({
@@ -385,6 +654,7 @@ export class CommanderStore {
     outputTokens = 0,
     durationSec = 0,
     modelKey = '',
+    immediate = false,
   }) {
     const day = todayKey();
     if (!this.metrics.days[day]) {
@@ -424,7 +694,20 @@ export class CommanderStore {
       d.byModel[modelKey].outputTokens += outputTokens;
       d.byModel[modelKey].durationSec += durationSec;
     }
-    this.persistMetrics();
+    if (immediate) {
+      this.persistMetrics();
+    } else {
+      this.scheduleMetricsPersist(600);
+    }
+  }
+
+  estimateModelCost(modelKey, inputTokens, outputTokens) {
+    const pricing = this.config.modelPricing || {};
+    const entry = pricing[modelKey] || pricing[modelKey.split('/').pop()] || null;
+    if (!entry) return null;
+    const cost = ((Number(inputTokens) || 0) / 1e6) * (Number(entry.inputPerM) || 0)
+      + ((Number(outputTokens) || 0) / 1e6) * (Number(entry.outputPerM) || 0);
+    return Math.round(cost * 10000) / 10000;
   }
 
   getStatsSummary() {
@@ -441,17 +724,35 @@ export class CommanderStore {
       inputTokens: 0,
       outputTokens: 0,
       durationSec: 0,
+      estimatedCost: 0,
     });
-    const todayStats = { ...emptyBucket(), ...(this.metrics.days[today] || {}) };
+    const todayRaw = this.metrics.days[today] || {};
+    const todayStats = { ...emptyBucket(), ...todayRaw };
     delete todayStats.byModel;
+
+    // Estimate today's cost from today's byModel map
+    let todayCost = 0;
+    let hasCostData = false;
+    for (const [mk, mv] of Object.entries(todayRaw.byModel || {})) {
+      const c = this.estimateModelCost(mk, mv.inputTokens, mv.outputTokens);
+      if (c !== null) {
+        todayCost += c;
+        hasCostData = true;
+      }
+    }
+    todayStats.estimatedCost = hasCostData ? Math.round(todayCost * 10000) / 10000 : null;
 
     const last7 = emptyBucket();
     const byModelMap = {};
     const cutoffMs = Date.now() - 7 * 24 * 3600 * 1000;
+    let last7Cost = 0;
+    let last7HasCost = false;
+
     for (const [dayStr, d] of Object.entries(this.metrics.days || {})) {
       const ts = Date.parse(`${dayStr}T00:00:00Z`);
       if (Number.isFinite(ts) && ts < cutoffMs) continue;
       for (const k of Object.keys(last7)) {
+        if (k === 'estimatedCost') continue;
         last7[k] += Number(d[k]) || 0;
       }
       for (const [mk, mv] of Object.entries(d.byModel || {})) {
@@ -464,8 +765,18 @@ export class CommanderStore {
     }
 
     const byModel = Object.values(byModelMap)
+      .map((item) => {
+        const c = this.estimateModelCost(item.model, item.inputTokens, item.outputTokens);
+        if (c !== null) {
+          last7Cost += c;
+          last7HasCost = true;
+        }
+        return { ...item, estimatedCost: c };
+      })
       .sort((a, b) => (b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens))
       .slice(0, 8);
+
+    last7.estimatedCost = last7HasCost ? Math.round(last7Cost * 10000) / 10000 : null;
 
     return {
       todayDate: today,

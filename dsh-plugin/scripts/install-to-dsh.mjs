@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,8 +18,38 @@ const desktopNodeModules = path.join(desktopProfile, 'node_modules');
 const generationsDir = path.join(profilesDir, '.generations');
 const liveDir = path.join(generationsDir, 'live');
 const desiredPath = path.join(generationsDir, 'desired.json');
+const bridgeFilePath = path.join(harnessDir, 'dsh-commander', 'bridge.json');
 
 const FILES_TO_COPY = ['package.json', 'index.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'lib'];
+
+function isDshRunning() {
+  // Check bridge.json pid first
+  try {
+    if (fs.existsSync(bridgeFilePath)) {
+      const info = JSON.parse(fs.readFileSync(bridgeFilePath, 'utf8'));
+      if (Number.isInteger(info?.pid)) {
+        try {
+          process.kill(info.pid, 0);
+          return { running: true, reason: `active bridge pid ${info.pid}` };
+        } catch { /* stale pid */ }
+      }
+    }
+  } catch { /* ignore */ }
+
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 4000,
+      });
+      if (/dsh[-_\s]?desktop\.exe/i.test(out)) {
+        return { running: true, reason: 'DSH Desktop process detected' };
+      }
+    } catch { /* ignore */ }
+  }
+  return { running: false, reason: '' };
+}
 
 function computeDirHash(rootDir) {
   const hash = createHash('sha256');
@@ -68,6 +99,14 @@ function removeLinkOrDir(targetPath) {
 }
 
 function main() {
+  const force = process.argv.includes('--force');
+  const status = isDshRunning();
+  if (status.running && !force) {
+    console.error(`[ABORT] DSH Desktop appears to be running (${status.reason}).`);
+    console.error('请先完全退出 DSH Desktop 再安装，或传 --force 强制覆盖安装（安装后需重启 DSH Desktop 生效）。');
+    process.exit(2);
+  }
+
   if (!fs.existsSync(desiredPath) || !fs.existsSync(desktopPkgPath)) {
     throw new Error(`DSH Desktop profile files not found under ${profilesDir}`);
   }
@@ -78,7 +117,6 @@ function main() {
   const genRoot = path.join(liveDir, generationId);
   const pkgDest = path.join(genRoot, 'node_modules', pkg.name);
 
-  // 1. Stage generation directory
   if (fs.existsSync(genRoot)) {
     fs.rmSync(genRoot, { recursive: true, force: true });
   }
@@ -104,7 +142,6 @@ function main() {
     },
   }, null, 2) + '\n', 'utf8');
 
-  // 2. Update desired.json
   const desired = JSON.parse(fs.readFileSync(desiredPath, 'utf8'));
   const oldGenIds = desired.filter((id) => typeof id === 'string' && id.startsWith(`${pkg.name}+`) && id !== generationId);
   const nextDesired = desired
@@ -113,7 +150,6 @@ function main() {
     .sort();
   fs.writeFileSync(desiredPath, JSON.stringify(nextDesired, null, 2) + '\n', 'utf8');
 
-  // 3. Project into profiles/desktop/package.json
   const desktopPkg = JSON.parse(fs.readFileSync(desktopPkgPath, 'utf8'));
   desktopPkg.dsh ??= {};
   desktopPkg.dsh.profile ??= {};
@@ -144,17 +180,19 @@ function main() {
 
   fs.writeFileSync(desktopPkgPath, JSON.stringify(desktopPkg, null, 2) + '\n', 'utf8');
 
-  // 4. Create junction in profiles/desktop/node_modules/dsh-commander
   const linkPath = path.join(desktopNodeModules, pkg.name);
   removeLinkOrDir(linkPath);
   fs.symlinkSync(pkgDest, linkPath, 'junction');
 
-  // 5. Sweep old dsh-commander generations
   for (const oldId of oldGenIds) {
     const oldDir = path.join(liveDir, oldId);
     if (fs.existsSync(oldDir)) {
-      fs.rmSync(oldDir, { recursive: true, force: true });
-      console.log('Swept old generation:', oldId);
+      try {
+        fs.rmSync(oldDir, { recursive: true, force: true });
+        console.log('Swept old generation:', oldId);
+      } catch {
+        console.warn('Could not sweep old generation right now (will clean next time):', oldId);
+      }
     }
   }
 

@@ -1,12 +1,81 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { computeChanges, createCheckpoint, rollbackCheckpoint } from './checkpoint.js';
+import {
+  computeChanges,
+  computeUnifiedDiff,
+  createCheckpoint,
+  deleteCheckpoint,
+  gcCheckpoints,
+  getCheckpointsDiskUsage,
+  rollbackCheckpoint,
+} from './checkpoint.js';
+import { ModelCircuitBreaker, toModelKey } from './circuit-breaker.js';
 import { sendDesktopNotification } from './notifier.js';
 import { buildVerifyFailureFollowup, runVerifyCommand } from './verify-gate.js';
+import {
+  createIsolatedWorktree,
+  isGitWorkingTree,
+  listIsolatedWorktrees,
+  removeIsolatedWorktree,
+} from './worktree-manager.js';
+
+function isTempPath(targetPath) {
+  const norm = normalizeWinPath(targetPath);
+  const tmpNorm = normalizeWinPath(os.tmpdir());
+  if (tmpNorm && (norm === tmpNorm || norm.startsWith(`${tmpNorm}\\`) || norm.startsWith(`${tmpNorm}/`))) return true;
+  return /[/\\](temp|tmp|__tmp__)[/\\]?/i.test(targetPath);
+}
+
+/**
+ * Derive a clean, concise session title from explicit title or prompt text.
+ * Preserves leading numbers that are part of real titles (e.g. "3D 贪吃蛇", "2048 小游戏")
+ * while stripping Markdown headings / bullet markers / numbered list prefixes ("1. ", "2) ").
+ */
+export function deriveTaskTitle(explicitTitle, promptText, prefix = '') {
+  const trimmedPrefix = typeof prefix === 'string' ? prefix.trim() : '';
+  const cleanPrefix = trimmedPrefix ? `${trimmedPrefix} ` : '';
+  const maxTotal = 60;
+
+  const rawExplicit = typeof explicitTitle === 'string' ? explicitTitle.replace(/\s+/g, ' ').trim() : '';
+  if (rawExplicit) {
+    const alreadyPrefixed = trimmedPrefix && rawExplicit.startsWith(trimmedPrefix);
+    const avail = alreadyPrefixed ? maxTotal : Math.max(12, maxTotal - cleanPrefix.length);
+    const base = rawExplicit.length > Math.min(42, avail)
+      ? `${rawExplicit.slice(0, Math.min(41, avail - 1))}…`
+      : rawExplicit;
+    return alreadyPrefixed ? base : `${cleanPrefix}${base}`;
+  }
+
+  const text = typeof promptText === 'string' ? promptText : '';
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^(?:\s*(?:[#>*\-]+\s+|\d+[.)、]\s+))+/, '').trim())
+    .filter((l) => l && !l.startsWith('```') && !l.startsWith('【DSH 接单'));
+  let candidate = lines[0] || text.replace(/\s+/g, ' ').trim();
+  candidate = candidate
+    .replace(/\[\[TASK_DONE\]\]/gi, '')
+    .replace(/^(请帮我|帮我|请你|请先|请直接|请把|请在当前(?:工作)?目录(?:下|中|里)?|请|现在|麻烦|需要你|我希望你|指挥\s*DSH\s*|让\s*DSH\s*)+/i, '')
+    .replace(/[`*_~]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let clause = candidate.split(/[。！？!?\n；;]/)[0]?.trim() || candidate;
+  const commaParts = clause.split(/[，,]/);
+  if (commaParts.length > 1 && commaParts[0].trim().length >= 10) {
+    clause = commaParts[0].trim();
+  }
+  const avail = Math.max(12, Math.min(32, maxTotal - cleanPrefix.length));
+  const rawBase = clause || '远程开发任务';
+  const clipped = rawBase.length > avail ? `${rawBase.slice(0, avail - 1)}…` : rawBase;
+  return `${cleanPrefix}${clipped}`;
+}
 
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_SESSION_LOGS = 80;
+const DEFERRED_LOCK_MAX_MS = 10 * 60 * 1000;
+
 const EXT_TO_MIME = Object.freeze({
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -75,30 +144,33 @@ function extractTextFromContent(content) {
     if (block.type === 'text' && typeof block.text === 'string') {
       parts.push(block.text);
     } else if (block.type === 'tool_use' || block.type === 'tool-call') {
-      const name = block.name || block.toolName || 'tool';
-      parts.push(`[ToolCall: ${name}]`);
+      parts.push(`[ToolCall:${block.name || block.toolName || 'tool'}]`);
     } else if (block.type === 'tool_result' || block.type === 'tool-result') {
       const isErr = block.isError || block.is_error;
       if (isErr) {
-        const errText = typeof block.content === 'string'
-          ? block.content.slice(0, 400)
-          : extractTextFromContent(block.content).slice(0, 400);
-        parts.push(`[ToolError: ${errText}]`);
+        parts.push(`[ToolError:${typeof block.content === 'string' ? block.content.slice(0, 200) : 'error'}]`);
       }
     }
   }
   return parts.join('\n').trim();
 }
 
+function isOnlyToolErrorText(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return true;
+  const stripped = clean.replace(/\[Tool(?:Call|Error):[^\]]*\]/g, '').trim();
+  return !stripped;
+}
+
 function summarizeAssistantRecords(records) {
-  if (!Array.isArray(records) || records.length === 0) return '';
+  if (!Array.isArray(records)) return '';
   const items = [];
   for (const rec of records) {
-    const ev = rec?.event ?? rec;
-    const msg = ev?.data?.message ?? ev?.message ?? ev?.data ?? ev;
-    const text = extractTextFromContent(msg?.content ?? msg?.text);
+    if (!rec || typeof rec !== 'object') continue;
+    const msg = rec.message ?? rec;
+    const text = extractTextFromContent(msg?.content ?? msg?.text ?? rec.text);
     if (text) {
-      items.push({ seq: ev?.seq, text });
+      items.push({ seq: rec.seq ?? 0, text });
     }
   }
   if (items.length >= 2 && Number.isFinite(items[0].seq) && Number.isFinite(items[items.length - 1].seq)) {
@@ -106,7 +178,7 @@ function summarizeAssistantRecords(records) {
       items.reverse();
     }
   }
-  return items.map((i) => i.text).join('\n\n').trim();
+  return items.map((x) => x.text).join('\n\n').trim();
 }
 
 function loadImagesFromParam(rawImages) {
@@ -123,32 +195,45 @@ function loadImagesFromParam(rawImages) {
         throw Object.assign(new Error(`Invalid image file: ${filePath}`), { statusCode: 400 });
       }
       if (stat.size > MAX_IMAGE_BYTES) {
-        throw Object.assign(new Error(`Image exceeds 8MB limit: ${filePath}`), { statusCode: 400 });
+        throw Object.assign(new Error(`Image too large (>8MB): ${filePath}`), { statusCode: 400 });
       }
       const ext = path.extname(filePath).toLowerCase();
       const mediaType = EXT_TO_MIME[ext];
       if (!mediaType) {
-        throw Object.assign(new Error(`Unsupported image extension "${ext}" (use png/jpg/jpeg/webp/gif)`), { statusCode: 400 });
+        throw Object.assign(new Error(`Unsupported image format "${ext}" (use png/jpg/webp/gif)`), { statusCode: 400 });
       }
-      const data = fs.readFileSync(filePath).toString('base64');
       loaded.push({
-        type: 'image',
-        data,
+        data: fs.readFileSync(filePath).toString('base64'),
         mediaType,
         name: path.basename(filePath),
         sourcePath: filePath,
       });
-    } else if (item && typeof item === 'object' && typeof item.data === 'string' && typeof item.mediaType === 'string') {
+    } else if (item && typeof item === 'object' && typeof item.base64 === 'string' && item.base64.trim()) {
+      const mediaType = typeof item.mediaType === 'string' && item.mediaType.startsWith('image/')
+        ? item.mediaType
+        : 'image/png';
       loaded.push({
-        type: 'image',
-        data: item.data,
-        mediaType: item.mediaType,
-        name: typeof item.name === 'string' ? item.name : 'image.png',
-        sourcePath: typeof item.path === 'string' ? item.path : '',
+        data: item.base64.trim(),
+        mediaType,
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'image.png',
+        sourcePath: '',
       });
     }
   }
   return loaded;
+}
+
+function dedupeFallbackHistory(existingList = [], newList = []) {
+  const merged = [];
+  const seen = new Set();
+  for (const item of [...existingList, ...newList]) {
+    if (!item || typeof item !== 'object') continue;
+    const key = `${item.attempt}|${item.model}|${item.at}|${item.reason}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+  }
+  return merged.slice(-12);
 }
 
 export class DshAdapter {
@@ -160,54 +245,248 @@ export class DshAdapter {
     this.activeWaitSessions = new Set();
     this.cancelledSessions = new Set();
     this.stalledNotified = new Set();
-    // Concurrency & per-workspace serial locking
+
+    // Model health circuit breaker
+    this.circuitBreaker = new ModelCircuitBreaker();
+
+    // Concurrency & per-workspace serial queue
+    this.workspaceLocks = new Map(); // cwdKey -> Promise
+    this.deferredLockReleasers = new Map(); // sessionId -> { release, timer }
     this.activeExecCount = 0;
-    this.globalWaitQueue = [];
-    this.workspaceLocks = new Map(); // normalizedCwd -> Promise tail
     this.queuedCount = 0;
+    this.globalWaitQueue = [];
+
+    // SSE real-time session event bus & ring-buffer logs
+    this.sessionSubscribers = new Map(); // sessionId -> Set<(event) => void>
+    this.globalSubscribers = new Set();
+    this.sessionLogs = new Map(); // sessionId -> Array<event>
+
+    // Worktree tracking
+    this.worktrees = new Map(); // worktreeId -> info
+
+    // Auto-delete checkpoints when tasks are evicted or cleared
+    this.store.onTasksEvicted = (evictedTasks) => {
+      for (const t of evictedTasks || []) {
+        if (t?.sessionId) {
+          deleteCheckpoint(t.sessionId, this.store.checkpointsDir);
+          this.cleanupSessionMemory(t.sessionId);
+        }
+      }
+    };
+
+    // Lightweight periodic watchdog (only checks when running tasks exist)
+    this._watchdogTimer = setInterval(() => {
+      void this.runPeriodicWatchdog();
+    }, 15000);
+    this._watchdogTimer.unref?.();
+  }
+
+  dispose() {
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
+    for (const [sid] of this.deferredLockReleasers.entries()) {
+      this.releaseDeferredLock(sid);
+    }
+    this.store.flush();
+  }
+
+  cleanupSessionMemory(sessionId) {
+    if (!sessionId) return;
+    this.recentSessionErrors.delete(sessionId);
+    this.cancelledSessions.delete(sessionId);
+    this.stalledNotified.delete(sessionId);
+    this.sessionLogs.delete(sessionId);
+    this.releaseDeferredLock(sessionId);
+  }
+
+  emitSessionEvent(sessionId, event) {
+    if (!sessionId || !event) return;
+    const payload = {
+      sessionId,
+      time: event.time || new Date().toISOString(),
+      type: event.type || 'info',
+      ...event,
+    };
+
+    // Store in ring buffer
+    let buf = this.sessionLogs.get(sessionId);
+    if (!buf) {
+      buf = [];
+      this.sessionLogs.set(sessionId, buf);
+    }
+    buf.push(payload);
+    if (buf.length > MAX_SESSION_LOGS) {
+      buf.splice(0, buf.length - MAX_SESSION_LOGS);
+    }
+    // Bound total tracked sessions in log memory
+    if (this.sessionLogs.size > 60) {
+      const oldestKey = this.sessionLogs.keys().next().value;
+      if (oldestKey && oldestKey !== sessionId) this.sessionLogs.delete(oldestKey);
+    }
+
+    // Clear stalled notification when fresh activity arrives
+    if (payload.type === 'assistant' || payload.type === 'tool' || payload.type === 'status') {
+      this.stalledNotified.delete(sessionId);
+    }
+
+    const subs = this.sessionSubscribers.get(sessionId);
+    if (subs) {
+      for (const fn of subs) {
+        try { fn(payload); } catch { /* ignore */ }
+      }
+    }
+    for (const fn of this.globalSubscribers) {
+      try { fn(payload); } catch { /* ignore */ }
+    }
+  }
+
+  subscribeSessionEvents(sessionId, listener, { replay = 20 } = {}) {
+    if (typeof listener !== 'function') return () => {};
+    if (sessionId === '*') {
+      this.globalSubscribers.add(listener);
+      return () => { this.globalSubscribers.delete(listener); };
+    }
+    if (!this.sessionSubscribers.has(sessionId)) {
+      this.sessionSubscribers.set(sessionId, new Set());
+    }
+    this.sessionSubscribers.get(sessionId).add(listener);
+
+    if (replay > 0) {
+      const recent = (this.sessionLogs.get(sessionId) || []).slice(-replay);
+      for (const ev of recent) {
+        try { listener({ ...ev, replayed: true }); } catch { /* ignore */ }
+      }
+    }
+
+    return () => {
+      const set = this.sessionSubscribers.get(sessionId);
+      if (set) {
+        set.delete(listener);
+        if (set.size === 0) this.sessionSubscribers.delete(sessionId);
+      }
+    };
+  }
+
+  getSessionLogs(sessionId, limit = 40) {
+    const buf = this.sessionLogs.get(sessionId) || [];
+    const n = Math.min(Math.max(Number(limit) || 40, 1), MAX_SESSION_LOGS);
+    return buf.slice(-n);
+  }
+
+  onSessionStatusChanged(sessionId, nextStatus) {
+    if (!sessionId) return;
+    this.emitSessionEvent(sessionId, { type: 'status', status: nextStatus });
+    if (nextStatus !== 'running') {
+      this.releaseDeferredLock(sessionId);
+    }
+  }
+
+  async runPeriodicWatchdog() {
+    const runningTasks = this.store.tasks.filter((t) => t.status === 'running');
+    if (runningTasks.length === 0) return;
+    const now = Date.now();
+    const stallMs = (this.store.config.stallThresholdSec || 180) * 1000;
+
+    for (const t of runningTasks) {
+      if (this.store.config.budgetGuardEnabled && !t.budgetTripped) {
+        const check = this.evaluateBudget(t.sessionId);
+        if (check.tripped) {
+          await this.enforceBudgetIfNeeded(t.sessionId).catch(() => {});
+          continue;
+        }
+      }
+      const lastActMs = t.lastActivityAt ? Date.parse(t.lastActivityAt) : Date.parse(t.startedAt || t.createdAt || now);
+      const agoSec = Math.max(0, Math.round((now - lastActMs) / 1000));
+      if ((now - lastActMs) >= stallMs && !this.stalledNotified.has(t.sessionId)) {
+        this.stalledNotified.add(t.sessionId);
+        this.emitSessionEvent(t.sessionId, {
+          type: 'stall',
+          summary: `已无响应 ${agoSec} 秒`,
+          lastActivityAgoSec: agoSec,
+        });
+        this.notify('DSH 指挥中心 · 疑似卡死提醒', `任务「${t.title || t.sessionId}」已无响应 ${agoSec} 秒，建议查看或介入。`, `stall:${t.sessionId}`);
+      }
+    }
   }
 
   recordSessionError(sessionId, message) {
     if (!sessionId) return;
+    const msg = String(message || 'error');
     this.recentSessionErrors.set(sessionId, {
+      message: msg,
       time: Date.now(),
-      message: String(message || 'Unknown error'),
     });
+    if (this.recentSessionErrors.size > 100) {
+      const oldestKey = this.recentSessionErrors.keys().next().value;
+      if (oldestKey) this.recentSessionErrors.delete(oldestKey);
+    }
+    this.emitSessionEvent(sessionId, { type: 'error', summary: msg.slice(0, 300) });
   }
 
-  notify(title, body) {
+  notify(title, body, dedupeKey = '') {
+    const cfg = this.store.config;
+    if (!cfg.desktopNotificationsEnabled) return;
     void sendDesktopNotification({
       title,
       body,
-      silent: !this.store.config.notifySound,
-      enabled: Boolean(this.store.config.desktopNotificationsEnabled),
+      silent: !cfg.notifySound,
+      enabled: true,
+      dedupeKey,
       logger: this.logger,
     });
   }
 
   async testNotification() {
     return await sendDesktopNotification({
-      title: 'DSH 远程指挥中心',
-      body: '桌面提醒测试成功（仅后台横幅提示，绝不抢占鼠标与当前窗口焦点）。',
+      title: 'DSH 指挥中心 · 通知测试',
+      body: '桌面静默横幅通知已就绪，不会抢占你的鼠标与窗口焦点。',
       silent: !this.store.config.notifySound,
       enabled: true,
+      force: true,
       logger: this.logger,
     });
   }
 
   getConcurrencyStatus() {
     return {
-      active: this.activeExecCount,
-      queued: this.queuedCount,
-      maxConcurrent: this.store.config.maxConcurrentTasks || 3,
+      activeTasks: this.activeExecCount,
+      queuedTasks: this.queuedCount,
+      maxConcurrentTasks: this.store.config.maxConcurrentTasks || 3,
       workspaceSerialLock: this.store.config.workspaceSerialLock !== false,
       lockedWorkspaces: this.workspaceLocks.size,
+      heldBackgroundLocks: this.deferredLockReleasers.size,
     };
   }
 
+  holdDeferredLock(sessionId, releaseFn) {
+    if (!sessionId || typeof releaseFn !== 'function') return;
+    this.releaseDeferredLock(sessionId);
+    const timer = setTimeout(() => {
+      this.releaseDeferredLock(sessionId);
+    }, DEFERRED_LOCK_MAX_MS);
+    timer.unref?.();
+    this.deferredLockReleasers.set(sessionId, { release: releaseFn, timer });
+  }
+
+  releaseDeferredLock(sessionId) {
+    const entry = this.deferredLockReleasers.get(sessionId);
+    if (!entry) return;
+    this.deferredLockReleasers.delete(sessionId);
+    clearTimeout(entry.timer);
+    try { entry.release(); } catch { /* ignore */ }
+  }
+
+  /**
+   * Acquires global concurrency slot + per-workspace serial lock (when enabled).
+   * If `fn` returns a running session without waiting (`wait: false` or `wait-timeout`),
+   * the per-workspace lock stays held until the session goes idle (or safety timeout)
+   * so another dispatch to the same directory cannot overwrite files mid-turn.
+   */
   async withExecutionSlot(cwdKey, fn) {
-    const useWsLock = Boolean(cwdKey && this.store.config.workspaceSerialLock !== false);
-    const maxConc = Math.max(1, Number(this.store.config.maxConcurrentTasks) || 3);
+    const maxConc = Math.max(1, Math.min(6, Number(this.store.config.maxConcurrentTasks) || 3));
+    const useWsLock = this.store.config.workspaceSerialLock !== false && Boolean(cwdKey);
 
     const runWithGlobal = async () => {
       if (this.activeExecCount >= maxConc) {
@@ -229,23 +508,44 @@ export class DshAdapter {
       return await runWithGlobal();
     }
 
-    const prevTail = this.workspaceLocks.get(cwdKey) || Promise.resolve();
+    const hadPrior = this.workspaceLocks.has(cwdKey);
+    const prevTail = hadPrior ? this.workspaceLocks.get(cwdKey) : null;
     let releaseWs;
-    const myGate = new Promise((resolve) => { releaseWs = resolve; });
-    const nextTail = prevTail.catch(() => {}).then(() => myGate);
+    let released = false;
+    const myGate = new Promise((resolve) => {
+      releaseWs = () => {
+        if (released) return;
+        released = true;
+        resolve();
+        if (this.workspaceLocks.get(cwdKey) === nextTail) {
+          this.workspaceLocks.delete(cwdKey);
+        }
+      };
+    });
+    const nextTail = prevTail ? prevTail.catch(() => {}).then(() => myGate) : myGate;
     this.workspaceLocks.set(cwdKey, nextTail);
 
-    const hadPrior = this.workspaceLocks.has(cwdKey) && prevTail !== Promise.resolve();
-    if (hadPrior) this.queuedCount += 1;
-    await prevTail.catch(() => {});
-    if (hadPrior) this.queuedCount = Math.max(0, this.queuedCount - 1);
+    if (hadPrior && prevTail) {
+      this.queuedCount += 1;
+      try {
+        await prevTail.catch(() => {});
+      } finally {
+        this.queuedCount = Math.max(0, this.queuedCount - 1);
+      }
+    }
 
+    let keepLockedSessionId = '';
     try {
-      return await runWithGlobal();
+      const result = await runWithGlobal();
+      if (result && result.status === 'running' && result.sessionId) {
+        keepLockedSessionId = result.sessionId;
+      }
+      return result;
     } finally {
-      releaseWs();
-      if (this.workspaceLocks.get(cwdKey) === nextTail) {
-        this.workspaceLocks.delete(cwdKey);
+      if (keepLockedSessionId) {
+        this.holdDeferredLock(keepLockedSessionId, releaseWs);
+      } else {
+        releaseWs();
       }
     }
   }
@@ -276,6 +576,7 @@ export class DshAdapter {
       permissionPresets: Boolean(s.permissionPresets),
       agents: Boolean(s.agents),
       sessionQuery: Boolean(s.sessionQuery),
+      approval: Boolean(s.approval),
       connection: Boolean(s.connection?.fetch?.register),
     };
   }
@@ -307,11 +608,27 @@ export class DshAdapter {
       };
     }
     const cfg = this.store.config;
+    const profile = options.profile || null;
     const role = typeof options.role === 'string' ? options.role.trim().toLowerCase() : '';
+
+    if (role && profile?.roleModels?.[role]) {
+      return {
+        source: `profile-role-${role}`,
+        ...profile.roleModels[role],
+      };
+    }
     if (role && cfg.roleModels?.[role]) {
       return {
         source: `role-${role}`,
         ...cfg.roleModels[role],
+      };
+    }
+    if (profile && profile.provider && profile.model) {
+      return {
+        source: 'workspace-profile',
+        provider: profile.provider,
+        model: profile.model,
+        reasoningEffort: profile.reasoningEffort || '',
       };
     }
     if (cfg.modelMode === 'custom' && cfg.provider && cfg.model) {
@@ -334,19 +651,21 @@ export class DshAdapter {
 
   async resolveModelChainAsync(override = null, options = {}) {
     let primary = this.resolveEffectiveModel(override, options);
-    // Auto-switch to vision role model when images are attached and primary doesn't support images
+    const profile = options.profile || null;
+    const visionModel = profile?.roleModels?.vision || this.store.config.roleModels?.vision;
+
     if (
       !override
       && options.hasImages
       && this.store.config.autoVisionSwitch !== false
-      && this.store.config.roleModels?.vision
+      && visionModel
       && primary
     ) {
       const primaryVision = await this.modelSupportsImages(primary);
       if (!primaryVision) {
         primary = {
           source: 'role-vision-auto',
-          ...this.store.config.roleModels.vision,
+          ...visionModel,
         };
       }
     }
@@ -366,7 +685,28 @@ export class DshAdapter {
         pushUnique({ source: 'fallback', ...fb });
       }
     }
+
+    // Apply circuit breaker reordering when cooldown is active and not explicitly overridden
+    if (!override && chain.length > 1 && (this.store.config.modelCooldownSec || 0) > 0) {
+      const { ordered, skippedCooling } = this.circuitBreaker.orderCandidates(chain);
+      if (skippedCooling.length > 0) {
+        this.logger?.info?.(`[dsh-commander] circuit breaker deprioritized cooling models: ${skippedCooling.map((s) => `${s.modelKey}(${s.remainingSec}s)`).join(', ')}`);
+      }
+      return ordered;
+    }
+
     return chain;
+  }
+
+  getModelHealth() {
+    return {
+      cooldownSec: this.store.config.modelCooldownSec ?? 240,
+      ...this.circuitBreaker.getSnapshot(),
+    };
+  }
+
+  resetModelHealth(modelKey = '') {
+    return this.circuitBreaker.reset(modelKey);
   }
 
   async modelSupportsImages(selection) {
@@ -426,6 +766,7 @@ export class DshAdapter {
     return {
       dshDefault,
       effective,
+      modelHealth: this.getModelHealth(),
       config: {
         modelMode: this.store.config.modelMode,
         provider: this.store.config.provider,
@@ -437,6 +778,8 @@ export class DshAdapter {
         roleModels: this.store.config.roleModels,
         autoVisionSwitch: this.store.config.autoVisionSwitch,
         autoEscalateOnRetry: this.store.config.autoEscalateOnRetry,
+        modelCooldownSec: this.store.config.modelCooldownSec,
+        modelPricing: this.store.config.modelPricing,
       },
       catalog,
     };
@@ -513,23 +856,75 @@ export class DshAdapter {
     const { workspaceRegistry } = this.getServices();
     if (workspaceId) {
       const w = workspaceRegistry?.get?.(workspaceId);
-      if (w) return { workspaceId: w.id, cwd: w.path, workspaceTitle: w.title };
+      if (w) return { workspaceId: w.id, cwd: w.path, workspaceTitle: w.title, targetCwdOverride: '', hostWorkspacePath: w.path };
       throw Object.assign(new Error(`Workspace "${workspaceId}" not found`), { statusCode: 404 });
     }
+
+    const policy = this.store.config.unmatchedWorkspacePolicy || 'auto-create';
+
     if (cwd) {
-      const targetNorm = normalizeWinPath(cwd);
+      const resolvedCwd = path.resolve(cwd);
+      const targetNorm = normalizeWinPath(resolvedCwd);
       const all = this.listWorkspaces();
       const matched = all.find((w) => normalizeWinPath(w.path) === targetNorm);
-      if (matched) return { workspaceId: matched.id, cwd: matched.path, workspaceTitle: matched.title };
-      return { workspaceId: undefined, cwd: path.resolve(cwd), workspaceTitle: path.basename(path.resolve(cwd)) };
+      if (matched) {
+        return { workspaceId: matched.id, cwd: matched.path, workspaceTitle: matched.title, targetCwdOverride: '', hostWorkspacePath: matched.path };
+      }
+
+      if (policy === 'auto-create' && !isTempPath(resolvedCwd) && fs.existsSync(resolvedCwd) && workspaceRegistry && typeof workspaceRegistry.create === 'function') {
+        try {
+          const title = path.basename(resolvedCwd) || resolvedCwd;
+          const createdWs = await workspaceRegistry.create(resolvedCwd, title);
+          if (createdWs?.id) {
+            this.logger?.info?.(`[dsh-commander] auto-created workspace "${title}" (${createdWs.id}) for ${resolvedCwd}`);
+            return {
+              workspaceId: createdWs.id,
+              cwd: createdWs.path || resolvedCwd,
+              workspaceTitle: createdWs.title || title,
+              targetCwdOverride: '',
+              hostWorkspacePath: createdWs.path || resolvedCwd,
+            };
+          }
+        } catch (err) {
+          this.logger?.warn?.(`[dsh-commander] auto-create workspace failed for ${resolvedCwd}: ${String(err)}`);
+        }
+      }
+
+      if (policy === 'use-default') {
+        const defWs = this.store.config.defaultWorkspaceId
+          ? workspaceRegistry?.get?.(this.store.config.defaultWorkspaceId)
+          : this.listWorkspaces()[0];
+        if (defWs?.id) {
+          const mismatch = normalizeWinPath(defWs.path) !== targetNorm;
+          return {
+            workspaceId: defWs.id,
+            cwd: resolvedCwd,
+            workspaceTitle: defWs.title || path.basename(defWs.path || ''),
+            targetCwdOverride: mismatch ? resolvedCwd : '',
+            hostWorkspacePath: defWs.path || '',
+            workspaceMismatchWarning: mismatch
+              ? `会话归组到默认工作区「${defWs.title}」(${defWs.path})，但目标目录为 ${resolvedCwd}；已注入目录强约束并按目标目录执行检查点与验收。`
+              : '',
+          };
+        }
+      }
+
+      return {
+        workspaceId: undefined,
+        cwd: resolvedCwd,
+        workspaceTitle: path.basename(resolvedCwd),
+        targetCwdOverride: '',
+        hostWorkspacePath: resolvedCwd,
+      };
     }
+
     if (this.store.config.defaultWorkspaceId) {
       const w = workspaceRegistry?.get?.(this.store.config.defaultWorkspaceId);
-      if (w) return { workspaceId: w.id, cwd: w.path, workspaceTitle: w.title };
+      if (w) return { workspaceId: w.id, cwd: w.path, workspaceTitle: w.title, targetCwdOverride: '', hostWorkspacePath: w.path };
     }
     const first = this.listWorkspaces()[0];
-    if (first) return { workspaceId: first.id, cwd: first.path, workspaceTitle: first.title };
-    return { workspaceId: undefined, cwd: process.cwd(), workspaceTitle: path.basename(process.cwd()) };
+    if (first) return { workspaceId: first.id, cwd: first.path, workspaceTitle: first.title, targetCwdOverride: '', hostWorkspacePath: first.path };
+    return { workspaceId: undefined, cwd: process.cwd(), workspaceTitle: path.basename(process.cwd()), targetCwdOverride: '', hostWorkspacePath: process.cwd() };
   }
 
   async applyModelToSession(sessionId, selected) {
@@ -570,6 +965,11 @@ export class DshAdapter {
     if (existing) {
       this.store.upsertTask({ sessionId, model: applied });
     }
+    this.emitSessionEvent(sessionId, {
+      type: 'model-switch',
+      summary: `已切换模型为 ${applied.provider}/${applied.model}`,
+      model: applied,
+    });
     return { sessionId, model: applied };
   }
 
@@ -607,17 +1007,25 @@ export class DshAdapter {
     if (!cfg.budgetGuardEnabled) return { tripped: false, reason: '' };
     const task = this.store.getTask(sessionId);
     if (!task) return { tripped: false, reason: '' };
+    const maxTokens = Number.isFinite(task.effectiveMaxTaskTokens) && task.effectiveMaxTaskTokens >= 0
+      ? task.effectiveMaxTaskTokens
+      : cfg.maxTaskTokens;
+    const maxDurationMin = Number.isFinite(task.effectiveMaxTaskDurationMin) && task.effectiveMaxTaskDurationMin >= 0
+      ? task.effectiveMaxTaskDurationMin
+      : cfg.maxTaskDurationMin;
+    const maxTurns = (Number(cfg.maxTaskTurns) || 0) + (Number(task.extraTurnAllowance) || 0);
+
     const totalTokens = (Number(task.inputTokens) || 0) + (Number(task.outputTokens) || 0);
-    if (cfg.maxTaskTokens > 0 && totalTokens > cfg.maxTaskTokens) {
-      return { tripped: true, reason: `token-budget-exceeded (${totalTokens} > ${cfg.maxTaskTokens})` };
+    if (maxTokens > 0 && totalTokens > maxTokens) {
+      return { tripped: true, reason: `token-budget-exceeded (${totalTokens} > ${maxTokens})` };
     }
-    if (cfg.maxTaskTurns > 0 && (Number(task.turns) || 0) > cfg.maxTaskTurns) {
-      return { tripped: true, reason: `turn-budget-exceeded (${task.turns} > ${cfg.maxTaskTurns})` };
+    if (cfg.maxTaskTurns > 0 && (Number(task.turns) || 0) > maxTurns) {
+      return { tripped: true, reason: `turn-budget-exceeded (${task.turns} > ${maxTurns})` };
     }
     const startedMs = task.startedAt ? Date.parse(task.startedAt) : Date.now();
     const elapsedMin = (Date.now() - startedMs) / 60000;
-    if (cfg.maxTaskDurationMin > 0 && elapsedMin > cfg.maxTaskDurationMin) {
-      return { tripped: true, reason: `duration-budget-exceeded (${elapsedMin.toFixed(1)}m > ${cfg.maxTaskDurationMin}m)` };
+    if (maxDurationMin > 0 && elapsedMin > maxDurationMin) {
+      return { tripped: true, reason: `duration-budget-exceeded (${elapsedMin.toFixed(1)}m > ${maxDurationMin}m)` };
     }
     return { tripped: false, reason: '' };
   }
@@ -639,8 +1047,9 @@ export class DshAdapter {
       budgetTripReason: check.reason,
       lastError: `触发防烧额度熔断：${check.reason}`,
     });
-    this.store.recordMetric({ budgetTripped: 1, failed: 1 });
-    this.notify('DSH 指挥中心 · 触发预算熔断', `任务「${task?.title || sessionId}」已自动暂停：${check.reason}`);
+    this.store.recordMetric({ budgetTripped: 1, failed: 1, immediate: true });
+    this.emitSessionEvent(sessionId, { type: 'budget-tripped', summary: check.reason });
+    this.notify('DSH 指挥中心 · 触发预算熔断', `任务「${task?.title || sessionId}」已自动暂停：${check.reason}`, `budget:${sessionId}`);
     return check;
   }
 
@@ -710,7 +1119,7 @@ export class DshAdapter {
         });
         try {
           const events = Array.isArray(obs?.events) ? obs.events : [];
-          for (let i = events.length - 1; i >= 0; i--) {
+          for (let i = events.length - 1; i >= 0; i -= 1) {
             const ev = events[i];
             if (!ev || ev.seq <= afterSeq) break;
             if (ev.type === 'turn/error' || ev.type === 'agent/error' || ev.type === 'error') {
@@ -740,36 +1149,101 @@ export class DshAdapter {
       throw Object.assign(new Error('Maximum 10 tasks per batch'), { statusCode: 400 });
     }
     const wait = params?.wait !== false;
-    const settled = await Promise.all(
-      rawTasks.map(async (item, index) => {
+    const isolateWorktree = Boolean(params?.isolateWorktree);
+    const createdWorktrees = [];
+
+    const preparedTasks = rawTasks.map((item, index) => {
+      const mergedItem = { ...item, wait: item.wait ?? wait };
+      if (isolateWorktree && mergedItem.cwd && isGitWorkingTree(mergedItem.cwd)) {
         try {
-          const res = await this.dispatchTask({ ...item, wait: item.wait ?? wait });
-          return { index, ok: true, ...res };
+          const wt = createIsolatedWorktree(mergedItem.cwd, {
+            stateDir: this.store.stateDir,
+            label: mergedItem.title || `batch-${index + 1}`,
+          });
+          this.worktrees.set(wt.id, wt);
+          createdWorktrees.push(wt);
+          return {
+            index,
+            item: { ...mergedItem, cwd: wt.taskCwd },
+            worktree: wt,
+          };
+        } catch (err) {
+          return {
+            index,
+            item: mergedItem,
+            worktree: null,
+            worktreeError: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+      return { index, item: mergedItem, worktree: null };
+    });
+
+    const settled = await Promise.all(
+      preparedTasks.map(async ({ index, item, worktree, worktreeError }) => {
+        try {
+          const res = await this.dispatchTask(item);
+          return {
+            index,
+            ok: true,
+            ...(worktree ? { worktree } : {}),
+            ...(worktreeError ? { worktreeError } : {}),
+            ...res,
+          };
         } catch (err) {
           return {
             index,
             ok: false,
             title: item?.title || `task-${index + 1}`,
+            ...(worktree ? { worktree } : {}),
             error: err instanceof Error ? err.message : String(err),
           };
         }
       }),
     );
+
     const succeeded = settled.filter((r) => r.ok).length;
     return {
       total: settled.length,
       succeeded,
       failed: settled.length - succeeded,
+      isolateWorktree,
+      worktrees: createdWorktrees,
       concurrency: this.getConcurrencyStatus(),
       results: settled,
     };
   }
 
-  async dispatchTask(params) {
+  listWorktrees() {
+    const diskList = listIsolatedWorktrees(this.store.stateDir);
+    return diskList.map((d) => ({
+      ...d,
+      ...(this.worktrees.get(d.id) || {}),
+    }));
+  }
+
+  cleanupWorktree({ id, worktreeRoot, gitRoot, branchName, deleteBranch = false } = {}) {
+    let info = id ? this.worktrees.get(id) : null;
+    if (!info && worktreeRoot) {
+      info = { worktreeRoot, gitRoot, branchName };
+    }
+    if (!info && id) {
+      const found = this.listWorktrees().find((w) => w.id === id);
+      if (found) info = found;
+    }
+    if (!info) {
+      throw Object.assign(new Error('Worktree not found; provide id or worktreeRoot'), { statusCode: 404 });
+    }
+    const res = removeIsolatedWorktree(info, { deleteBranch: Boolean(deleteBranch) });
+    if (info.id) this.worktrees.delete(info.id);
+    return res;
+  }
+
+  async dispatchTask(params, externalSignal = null) {
     if (!this.store.config.enabled) {
       throw Object.assign(new Error('DSH Commander is currently disabled in DSH Desktop settings'), { statusCode: 403 });
     }
-    const { sessionController } = this.getServices();
+    const { sessionController, workspaceRegistry } = this.getServices();
     if (!sessionController) {
       throw Object.assign(new Error('DSH sessionController service is unavailable'), { statusCode: 503 });
     }
@@ -779,7 +1253,7 @@ export class DshAdapter {
       throw Object.assign(new Error('prompt must be a non-empty string'), { statusCode: 400 });
     }
 
-    // Resolve cwd up-front so per-workspace serial lock protects same-folder edits
+    // Resolve cwd up-front (including default workspace fallback) so serial lock ALWAYS protects same folder
     let lockCwdKey = '';
     if (params.cwd) {
       lockCwdKey = normalizeWinPath(params.cwd);
@@ -789,18 +1263,27 @@ export class DshAdapter {
     } else if (params.workspaceId) {
       const ws = this.listWorkspaces().find((w) => w.id === params.workspaceId);
       if (ws?.path) lockCwdKey = normalizeWinPath(ws.path);
+    } else {
+      const defWs = this.store.config.defaultWorkspaceId
+        ? workspaceRegistry?.get?.(this.store.config.defaultWorkspaceId)
+        : this.listWorkspaces()[0];
+      if (defWs?.path) lockCwdKey = normalizeWinPath(defWs.path);
     }
 
-    return await this.withExecutionSlot(lockCwdKey, () => this._dispatchTaskLocked(params, promptText));
+    return await this.withExecutionSlot(lockCwdKey, () => this._dispatchTaskLocked(params, promptText, externalSignal));
   }
 
-  async _dispatchTaskLocked(params, promptText) {
+  async _dispatchTaskLocked(params, promptText, externalSignal = null) {
     const { sessionController } = this.getServices();
     const parsedImages = loadImagesFromParam(params.images);
 
     let sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
-    let workspaceMeta = { workspaceId: undefined, cwd: '', workspaceTitle: '' };
+    let workspaceMeta = { workspaceId: undefined, cwd: '', workspaceTitle: '', targetCwdOverride: '', workspaceMismatchWarning: '' };
     let createdNew = false;
+
+    const resolvedTitle = this.store.config.autoTitleEnabled !== false
+      ? deriveTaskTitle(params.title, promptText, this.store.config.autoTitlePrefix || '')
+      : (typeof params.title === 'string' ? params.title.trim().slice(0, 120) : '');
 
     if (!sessionId) {
       workspaceMeta = await this.resolveWorkspaceArg({
@@ -814,9 +1297,9 @@ export class DshAdapter {
       sessionId = created.sessionId;
       createdNew = true;
 
-      if (params.title && typeof params.title === 'string' && params.title.trim()) {
+      if (resolvedTitle) {
         try {
-          await sessionController.rename({ sessionId, title: params.title.trim().slice(0, 120) });
+          await sessionController.rename({ sessionId, title: resolvedTitle });
         } catch (err) {
           this.logger?.warn?.(`[dsh-commander] rename failed: ${String(err)}`);
         }
@@ -828,44 +1311,90 @@ export class DshAdapter {
           workspaceId: existing.workspaceId || undefined,
           cwd: existing.cwd || '',
           workspaceTitle: existing.workspaceTitle || '',
+          targetCwdOverride: '',
+          workspaceMismatchWarning: '',
         };
+      }
+      if (params.title && typeof params.title === 'string' && params.title.trim()) {
+        try {
+          await sessionController.rename({ sessionId, title: resolvedTitle });
+        } catch (err) {
+          this.logger?.warn?.(`[dsh-commander] rename existing session failed: ${String(err)}`);
+        }
       }
     }
 
     this.cancelledSessions.delete(sessionId);
 
-    // Pre-task checkpoint for new tasks
+    // Resolve project/workspace-level profile
+    const profile = this.store.resolveWorkspaceProfile(workspaceMeta.cwd, workspaceMeta.workspaceId || '');
+
+    // Pre-task checkpoint for new tasks + automatic checkpoint GC
     let checkpoint = null;
     if (createdNew && this.store.config.autoCheckpoint && workspaceMeta.cwd) {
       try {
         checkpoint = createCheckpoint(workspaceMeta.cwd, sessionId, this.store.checkpointsDir);
+        const keepIds = this.store.tasks
+          .filter((t) => ['running', 'input-required', 'queued'].includes(t.status))
+          .map((t) => t.sessionId);
+        keepIds.push(sessionId);
+        gcCheckpoints(this.store.checkpointsDir, {
+          maxCount: this.store.config.checkpointMaxCount ?? 20,
+          maxTotalMb: this.store.config.checkpointMaxTotalMb ?? 200,
+          keepSessionIds: keepIds,
+        });
       } catch (err) {
         this.logger?.warn?.(`[dsh-commander] checkpoint creation failed: ${String(err)}`);
       }
     }
 
-    // Apply permission preset
-    const requestedPreset = params.permissionPreset || (createdNew ? this.store.config.permissionPreset : '');
+    // Apply permission preset (explicit > profile > global default)
+    const requestedPreset = params.permissionPreset
+      || (createdNew ? (profile?.permissionPreset || this.store.config.permissionPreset) : '');
     let appliedPreset = '';
     if (requestedPreset) {
       appliedPreset = await this.applyPermissionToSession(sessionId, requestedPreset);
     }
 
-    // Resolve verifyCommand
+    // Resolve verifyCommand & verify settings (explicit > existing > profile > global)
     const existingPre = this.store.getTask(sessionId);
     const verifyCommand = typeof params.verifyCommand === 'string'
       ? params.verifyCommand.trim()
-      : (existingPre?.verifyCommand || (this.store.config.autoVerifyEnabled ? this.store.config.defaultVerifyCommand : ''));
+      : (existingPre?.verifyCommand
+        || (this.store.config.autoVerifyEnabled ? (profile?.verifyCommand || this.store.config.defaultVerifyCommand) : ''));
+    const effectiveVerifyTimeoutSec = profile?.verifyTimeoutSec > 0
+      ? profile.verifyTimeoutSec
+      : (this.store.config.verifyTimeoutSec || 120);
+    const effectiveMaxVerifyRetries = params.maxVerifyRetries !== undefined
+      ? Number(params.maxVerifyRetries)
+      : (profile && profile.maxVerifyRetries >= 0 ? profile.maxVerifyRetries : (this.store.config.maxVerifyRetries ?? 2));
+
+    // Check if existing session was already budget-tripped before clearing flag
+    if (!createdNew && existingPre?.budgetTripped) {
+      if (!params.resetBudget) {
+        return {
+          sessionId,
+          createdNew: false,
+          status: 'budget-tripped',
+          budgetTripped: true,
+          budgetTripReason: existingPre.budgetTripReason || 'budget-already-tripped',
+          needsImmediateAction: true,
+          hint: '该会话此前已触发防烧额度熔断。如需继续追问，请传 resetBudget: true（将追加 3 轮宽限）或开启新会话。',
+          model: existingPre.model || null,
+        };
+      }
+    }
 
     // Auto-escalate to reasoning role model if followup turn >= 2 and configured
     let roleToUse = typeof params.role === 'string' ? params.role.trim().toLowerCase() : '';
     let escalatedModel = false;
+    const reasoningModel = profile?.roleModels?.reasoning || this.store.config.roleModels?.reasoning;
     if (
       !createdNew
       && !roleToUse
       && !(params.provider && params.model)
       && this.store.config.autoEscalateOnRetry !== false
-      && this.store.config.roleModels?.reasoning
+      && reasoningModel
       && (existingPre?.turns || 1) >= 2
     ) {
       roleToUse = 'reasoning';
@@ -878,12 +1407,16 @@ export class DshAdapter {
     const candidateChain = await this.resolveModelChainAsync(modelOverride, {
       role: roleToUse,
       hasImages: parsedImages.length > 0,
+      profile,
     });
 
     const workerNote = (createdNew && this.store.config.autoAttachWorkerPrompt && this.store.config.workerDeliveryPrompt)
       ? `${this.store.config.workerDeliveryPrompt}\n\n---\n\n`
       : '';
-    const basePromptText = `${workerNote}${promptText}`;
+    const targetDirNote = (createdNew && workspaceMeta.targetCwdOverride)
+      ? `【本次目标项目目录：${workspaceMeta.targetCwdOverride}（所有文件读写与终端命令必须严格在该目录下执行，严禁改动工作区其他目录）】\n\n`
+      : '';
+    const basePromptText = `${workerNote}${targetDirNote}${promptText}`;
 
     const fallbackHistory = [];
     let appliedModel = null;
@@ -895,26 +1428,28 @@ export class DshAdapter {
     const maxAttempts = (shouldWait && candidateChain.length > 1) ? candidateChain.length : 1;
 
     if (createdNew) {
-      const mKey = candidateChain[0] ? `${candidateChain[0].provider}/${candidateChain[0].model}` : '';
+      const mKey = toModelKey(candidateChain[0]);
       this.store.recordMetric({ dispatches: 1, modelKey: mKey });
     }
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const candidate = candidateChain[attempt] || null;
+      const candKey = toModelKey(candidate);
       if (candidate && (createdNew || modelOverride || roleToUse || attempt > 0)) {
         try {
           appliedModel = await this.applyModelToSession(sessionId, candidate);
           modelSource = candidate.source || modelSource;
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
+          this.circuitBreaker.recordFailure(candKey, errMsg, this.store.config.modelCooldownSec ?? 240);
           fallbackHistory.push({
             attempt: attempt + 1,
-            model: `${candidate.provider}/${candidate.model}`,
+            model: candKey || 'default',
             reason: `model-select-failed: ${errMsg}`,
             at: new Date().toISOString(),
           });
           if (attempt + 1 < maxAttempts) continue;
-          this.notify('DSH 指挥中心 · 模型全部失败', `任务「${params.title || sessionId}」主/备模型均不可用：${errMsg.slice(0, 120)}`);
+          this.notify('DSH 指挥中心 · 模型全部失败', `任务「${params.title || sessionId}」主/备模型均不可用：${errMsg.slice(0, 120)}`, `mfail:${sessionId}`);
           throw err;
         }
       }
@@ -954,22 +1489,27 @@ export class DshAdapter {
 
       const existingTask = this.store.getTask(sessionId);
       const nowIso = new Date().toISOString();
-      const mergedFallbacks = [
-        ...(existingTask?.fallbackHistory || []),
-        ...fallbackHistory,
-      ].slice(-10);
+      const mergedFallbacks = dedupeFallbackHistory(existingTask?.fallbackHistory || [], fallbackHistory);
+      const extraTurnAllowance = (!createdNew && existingPre?.budgetTripped && params.resetBudget)
+        ? (existingTask?.extraTurnAllowance || 0) + 3
+        : (existingTask?.extraTurnAllowance || 0);
 
       this.store.upsertTask({
         sessionId,
-        title: (params.title && params.title.trim()) || existingTask?.title || promptText.slice(0, 60),
+        title: resolvedTitle || existingTask?.title || promptText.slice(0, 60),
         workspaceId: workspaceMeta.workspaceId ?? existingTask?.workspaceId ?? '',
         workspaceTitle: workspaceMeta.workspaceTitle || existingTask?.workspaceTitle || '',
         cwd: workspaceMeta.cwd || existingTask?.cwd || '',
+        appliedProfile: profile ? { id: profile.id, name: profile.name, source: profile.source } : (existingTask?.appliedProfile || null),
+        effectiveMaxTaskTokens: profile && profile.maxTaskTokens >= 0 ? profile.maxTaskTokens : undefined,
+        effectiveMaxTaskDurationMin: profile && profile.maxTaskDurationMin >= 0 ? profile.maxTaskDurationMin : undefined,
+        extraTurnAllowance,
         model: appliedModel || stateBefore.model || candidate,
         modelSource,
         escalatedModel: escalatedModel || Boolean(existingTask?.escalatedModel),
         permissionPreset: appliedPreset || existingTask?.permissionPreset || '',
         verifyCommand,
+        verifyTimeoutSec: effectiveVerifyTimeoutSec,
         status: 'running',
         startedAt: createdNew && attempt === 0 ? nowIso : (existingTask?.startedAt || nowIso),
         lastActivityAt: nowIso,
@@ -982,6 +1522,13 @@ export class DshAdapter {
         budgetTripped: false,
         budgetTripReason: '',
         lastError: '',
+      });
+
+      this.emitSessionEvent(sessionId, {
+        type: 'dispatch',
+        summary: `${createdNew ? '新派单' : '追加指令'} (${toModelKey(activeSelection) || 'default'})`,
+        model: activeSelection,
+        attempt: attempt + 1,
       });
 
       // Check turn budget before sending
@@ -1002,12 +1549,17 @@ export class DshAdapter {
         await this.sendPromptContentToSession(sessionId, contentBlocks, requestId, params.mode || 'queue');
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        this.circuitBreaker.recordFailure(candKey, errMsg, this.store.config.modelCooldownSec ?? 240);
         if (attempt + 1 < maxAttempts && RECOVERABLE_ERROR_RE.test(errMsg)) {
           fallbackHistory.push({
             attempt: attempt + 1,
-            model: candidate ? `${candidate.provider}/${candidate.model}` : 'default',
+            model: candKey || 'default',
             reason: errMsg.slice(0, 300),
             at: new Date().toISOString(),
+          });
+          this.emitSessionEvent(sessionId, {
+            type: 'fallback',
+            summary: `模型 ${candKey} 失败，切备用 #${attempt + 1}：${errMsg.slice(0, 120)}`,
           });
           this.logger?.warn?.(`[dsh-commander] prompt error on attempt ${attempt + 1}, switching to fallback model: ${errMsg}`);
           continue;
@@ -1018,11 +1570,13 @@ export class DshAdapter {
       if (!shouldWait) {
         return {
           sessionId,
+          title: resolvedTitle,
           createdNew,
           accepted: true,
           afterSeq: lastAfterSeq,
           model: appliedModel || stateBefore.model || candidate,
           modelSource,
+          appliedProfile: profile ? { id: profile.id, name: profile.name, source: profile.source } : null,
           permissionPreset: appliedPreset || existingTask?.permissionPreset || '',
           workspace: workspaceMeta,
           checkpoint: checkpoint || existingTask?.checkpoint || null,
@@ -1043,24 +1597,37 @@ export class DshAdapter {
           maxMessages: Number(params.maxMessages) || 50,
           autoContinue: params.autoContinue,
           verifyCommand,
-          maxVerifyRetries: params.maxVerifyRetries,
+          verifyTimeoutSec: effectiveVerifyTimeoutSec,
+          maxVerifyRetries: effectiveMaxVerifyRetries,
+          profile,
+          signal: externalSignal,
         });
       } finally {
         this.activeWaitSessions.delete(sessionId);
       }
 
-      if (attempt + 1 < maxAttempts && finalWaitResult.status === 'idle' && !finalWaitResult.assistantText && !finalWaitResult.budgetTripped) {
+      const noUsableReply = !finalWaitResult.assistantText || isOnlyToolErrorText(finalWaitResult.assistantText);
+      if (attempt + 1 < maxAttempts && finalWaitResult.status === 'idle' && noUsableReply && !finalWaitResult.budgetTripped) {
         const turnErr = await this.inspectTurnErrorAfterSeq(sessionId, lastAfterSeq);
         if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
+          this.circuitBreaker.recordFailure(candKey, turnErr, this.store.config.modelCooldownSec ?? 240);
           fallbackHistory.push({
             attempt: attempt + 1,
-            model: candidate ? `${candidate.provider}/${candidate.model}` : 'default',
+            model: candKey || 'default',
             reason: turnErr.slice(0, 300),
             at: new Date().toISOString(),
+          });
+          this.emitSessionEvent(sessionId, {
+            type: 'fallback',
+            summary: `模型 ${candKey} 轮次报错，自动切换备用 #${attempt + 1}`,
           });
           this.logger?.warn?.(`[dsh-commander] recoverable turn error (${turnErr.slice(0, 120)}), auto-switching to fallback #${attempt + 1}`);
           continue;
         }
+      }
+
+      if (finalWaitResult.status === 'idle' && !noUsableReply) {
+        this.circuitBreaker.recordSuccess(candKey);
       }
       break;
     }
@@ -1068,17 +1635,19 @@ export class DshAdapter {
     const updatedTask = this.store.getTask(sessionId);
     return {
       sessionId,
+      title: updatedTask?.title || resolvedTitle,
       createdNew,
       afterSeq: lastAfterSeq,
       model: updatedTask?.model || appliedModel,
       modelSource,
+      appliedProfile: updatedTask?.appliedProfile || (profile ? { id: profile.id, name: profile.name, source: profile.source } : null),
       escalatedModel: Boolean(updatedTask?.escalatedModel),
       permissionPreset: updatedTask?.permissionPreset || appliedPreset,
       workspace: workspaceMeta,
       checkpoint: updatedTask?.checkpoint || checkpoint,
       imageAttachStatus,
       imagesAttached: imageAttachStatus === 'attached' ? parsedImages.length : 0,
-      fallbackHistory,
+      fallbackHistory: dedupeFallbackHistory([], fallbackHistory),
       ...(finalWaitResult || {}),
     };
   }
@@ -1109,6 +1678,120 @@ export class DshAdapter {
     throw Object.assign(new Error('No prompt dispatch method found on sessionController'), { statusCode: 500 });
   }
 
+  /**
+   * Remote approval / input-required response loop.
+   * Allows external commander AI or panel UI to approve/deny pending tool requests
+   * or reply to interactive questions without switching back to DSH Desktop.
+   */
+  async respondInput(sessionId, { decision = '', reply = '', requestId = '', wait = false, timeoutMs = 120000 } = {}) {
+    const { sessionController, approval, agents } = this.getServices();
+    const state = await this.readSessionState(sessionId);
+    const pending = state.pendingInput;
+    const normDecision = typeof decision === 'string' ? decision.trim().toLowerCase() : '';
+    const cleanReply = typeof reply === 'string' ? reply.trim() : '';
+
+    if (!normDecision && !cleanReply) {
+      throw Object.assign(new Error('Must provide either decision ("approve"/"deny") or reply text'), { statusCode: 400 });
+    }
+
+    const isApprove = ['approve', 'allow', 'yes', 'accept', 'once', 'always'].includes(normDecision);
+    const isDeny = ['deny', 'reject', 'no', 'cancel'].includes(normDecision);
+    const targetReqId = requestId || pending?.requestId || pending?.id || pending?.approvalId || '';
+    let handledVia = '';
+
+    // 1. Try native approval service / sessionController approval handlers first
+    if (isApprove || isDeny) {
+      const approved = isApprove;
+      const agent = agents?.get?.(sessionId);
+      const decisionVal = normDecision === 'always' ? 'always' : (approved ? 'approve' : 'deny');
+
+      if (approval) {
+        if (typeof approval.respond === 'function') {
+          await approval.respond({ sessionId, requestId: targetReqId, decision: decisionVal, approved, reason: cleanReply });
+          handledVia = 'approval.respond';
+        } else if (typeof approval.resolve === 'function') {
+          await approval.resolve(targetReqId || sessionId, approved, cleanReply);
+          handledVia = 'approval.resolve';
+        } else if (typeof approval.decide === 'function') {
+          await approval.decide({ sessionId, agent, requestId: targetReqId, decision: decisionVal, approved });
+          handledVia = 'approval.decide';
+        } else if (approved && typeof approval.approve === 'function') {
+          await approval.approve(targetReqId || sessionId);
+          handledVia = 'approval.approve';
+        } else if (!approved && typeof approval.deny === 'function') {
+          await approval.deny(targetReqId || sessionId, cleanReply);
+          handledVia = 'approval.deny';
+        }
+      }
+
+      if (!handledVia && sessionController) {
+        if (typeof sessionController.respondInput === 'function') {
+          await sessionController.respondInput({ sessionId, requestId: targetReqId, decision: decisionVal, approved, text: cleanReply });
+          handledVia = 'sessionController.respondInput';
+        } else if (typeof sessionController.approve === 'function') {
+          await sessionController.approve({ sessionId, requestId: targetReqId, approved, decision: decisionVal });
+          handledVia = 'sessionController.approve';
+        }
+      }
+    }
+
+    // 2. If text reply or no dedicated approval API handled it, send input via sessionController / prompt
+    if (!handledVia) {
+      if (sessionController && typeof sessionController.respondInput === 'function') {
+        await sessionController.respondInput({
+          sessionId,
+          requestId: targetReqId,
+          text: cleanReply || (isApprove ? '同意，请继续执行。' : '拒绝此操作，请换一种安全方式继续。'),
+          decision: normDecision || 'reply',
+        });
+        handledVia = 'sessionController.respondInput';
+      } else {
+        const textToSend = cleanReply
+          || (isApprove ? '【指挥中心远程审批：已批准】请继续执行任务。' : '【指挥中心远程审批：已拒绝该操作】请取消该高危操作并改用安全方案继续完成任务。');
+        await this.sendPromptContentToSession(sessionId, [{ type: 'text', text: textToSend }], `resp_${randomUUID()}`, 'queue');
+        handledVia = 'sessionController.prompt';
+      }
+    }
+
+    this.cancelledSessions.delete(sessionId);
+    const existing = this.store.getTask(sessionId);
+    if (existing) {
+      this.store.upsertTask({
+        sessionId,
+        status: 'running',
+        stoppedEarly: false,
+        stopReason: '',
+        pendingInput: null,
+        lastAfterSeq: state.cursor,
+        lastActivityAt: new Date().toISOString(),
+      });
+    }
+
+    this.emitSessionEvent(sessionId, {
+      type: 'approval-response',
+      decision: normDecision || 'reply',
+      handledVia,
+      summary: `远程批复：${normDecision || 'reply'}${cleanReply ? ` (${cleanReply.slice(0, 80)})` : ''}`,
+    });
+
+    let waitResult = null;
+    if (wait) {
+      waitResult = await this.waitForSession(sessionId, {
+        afterSeq: state.cursor,
+        timeoutMs: Math.min(Math.max(Number(timeoutMs) || 120000, 1000), 300000),
+      });
+    }
+
+    return {
+      ok: true,
+      sessionId,
+      decision: normDecision || 'reply',
+      reply: cleanReply,
+      handledVia,
+      ...(waitResult ? { waitResult } : {}),
+    };
+  }
+
   async waitForSession(sessionId, options = {}) {
     const { sessionController } = this.getServices();
     if (!sessionController || typeof sessionController.wait !== 'function') {
@@ -1126,9 +1809,11 @@ export class DshAdapter {
     const verifyCommand = typeof options.verifyCommand === 'string'
       ? options.verifyCommand.trim()
       : (existing?.verifyCommand || '');
+    const verifyTimeoutSec = Number(options.verifyTimeoutSec) || existing?.verifyTimeoutSec || this.store.config.verifyTimeoutSec || 120;
     const maxVerifyRetries = Number.isFinite(Number(options.maxVerifyRetries))
       ? Math.max(0, Math.min(5, Number(options.maxVerifyRetries)))
       : (this.store.config.maxVerifyRetries ?? 2);
+    const externalSignal = options.signal || null;
 
     let reason = 'idle';
     let state = null;
@@ -1147,8 +1832,21 @@ export class DshAdapter {
     this.activeWaitSessions.add(sessionId);
     try {
       for (;;) {
+        if (externalSignal?.aborted) {
+          return {
+            sessionId,
+            reason: 'client-aborted',
+            status: 'running',
+            cursor: currentAfterSeq,
+            aborted: true,
+          };
+        }
+
         const remainingMs = Math.max(1000, deadlineAt - Date.now());
         const ac = new AbortController();
+        const onExtAbort = () => ac.abort();
+        if (externalSignal) externalSignal.addEventListener('abort', onExtAbort, { once: true });
+
         let res;
         try {
           res = await sessionController.wait({
@@ -1158,6 +1856,9 @@ export class DshAdapter {
             maxMessages,
           }, ac.signal);
         } catch (err) {
+          if (externalSignal?.aborted) {
+            return { sessionId, reason: 'client-aborted', status: 'running', cursor: currentAfterSeq, aborted: true };
+          }
           const msg = String(err);
           if (msg.includes('wait-timeout')) {
             const st = await this.readSessionState(sessionId).catch(() => null);
@@ -1178,6 +1879,8 @@ export class DshAdapter {
             };
           }
           throw err;
+        } finally {
+          if (externalSignal) externalSignal.removeEventListener('abort', onExtAbort);
         }
 
         reason = res?.reason || 'idle';
@@ -1201,7 +1904,12 @@ export class DshAdapter {
         if (status === 'input-required') {
           stoppedEarly = true;
           stopReason = 'input-required';
-          this.notify('DSH 指挥中心 · 需要确认', `任务「${existing?.title || sessionId}」暂停等待审批或输入。`);
+          this.emitSessionEvent(sessionId, {
+            type: 'input-required',
+            pendingInput: state?.pendingInput || null,
+            summary: '任务暂停，等待审批或输入',
+          });
+          this.notify('DSH 指挥中心 · 需要确认', `任务「${existing?.title || sessionId}」暂停等待审批或输入，可在面板或通过 dsh_respond_input 远程批复。`, `input:${sessionId}`);
           break;
         }
 
@@ -1209,12 +1917,12 @@ export class DshAdapter {
           break;
         }
 
-        // Check premature stop
         const check = detectPrematureStop(assistantText, state?.pendingInput);
         stopReason = check.reason;
 
         // Don't auto-continue if turn actually failed with recoverable provider error (let fallback handle)
-        const turnErr = !assistantText ? await this.inspectTurnErrorAfterSeq(sessionId, currentAfterSeq) : '';
+        const noUsableReply = !assistantText || isOnlyToolErrorText(assistantText);
+        const turnErr = noUsableReply ? await this.inspectTurnErrorAfterSeq(sessionId, currentAfterSeq) : '';
         if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
           break;
         }
@@ -1223,6 +1931,10 @@ export class DshAdapter {
           if (allowAutoContinue && autoContinueCount < maxContinues && (deadlineAt - Date.now()) > 10000) {
             autoContinueCount += 1;
             this.store.recordMetric({ autoContinues: 1 });
+            this.emitSessionEvent(sessionId, {
+              type: 'auto-continue',
+              summary: `防偷停自动续推 #${autoContinueCount}/${maxContinues} (${check.reason})`,
+            });
             this.logger?.info?.(`[dsh-commander] premature stop (${check.reason}) on ${sessionId}; auto-continuing #${autoContinueCount}/${maxContinues}`);
             currentAfterSeq = state?.cursor ?? currentAfterSeq;
             this.store.upsertTask({
@@ -1250,13 +1962,27 @@ export class DshAdapter {
           stoppedEarly = false;
         }
 
-        // Auto-Verify Gate: run verifyCommand silently when DSH settles!
+        // Auto-Verify Gate
         const curTask = this.store.getTask(sessionId);
         if (verifyCommand && curTask?.cwd && this.store.config.autoVerifyEnabled !== false) {
-          const vRes = await runVerifyCommand(verifyCommand, curTask.cwd, this.store.config.verifyTimeoutSec || 120);
+          this.emitSessionEvent(sessionId, {
+            type: 'verify-start',
+            command: verifyCommand,
+            summary: `开始自动验收：${verifyCommand}`,
+          });
+          const vRes = await runVerifyCommand(verifyCommand, curTask.cwd, verifyTimeoutSec);
           verifyAttempt += 1;
           verifyResult = { ...vRes, attempts: verifyAttempt };
           this.store.upsertTask({ sessionId, verifyResult });
+          this.emitSessionEvent(sessionId, {
+            type: 'verify-end',
+            passed: vRes.passed,
+            exitCode: vRes.exitCode,
+            durationMs: vRes.durationMs,
+            summary: vRes.passed
+              ? `自动验收通过 (${(vRes.durationMs / 1000).toFixed(1)}s)`
+              : `自动验收失败 (exit ${vRes.exitCode})`,
+          });
 
           if (vRes.passed) {
             this.store.recordMetric({ verifyPassed: 1 });
@@ -1265,10 +1991,10 @@ export class DshAdapter {
           this.store.recordMetric({ verifyFailed: 1 });
 
           if (verifyAttempt <= maxVerifyRetries && (deadlineAt - Date.now()) > 15000) {
-            // Optional auto-escalation to reasoning model on verify failure
-            if (this.store.config.autoEscalateOnRetry !== false && this.store.config.roleModels?.reasoning) {
+            const reasoningTarget = options.profile?.roleModels?.reasoning || this.store.config.roleModels?.reasoning;
+            if (this.store.config.autoEscalateOnRetry !== false && reasoningTarget) {
               try {
-                const esc = await this.applyModelToSession(sessionId, this.store.config.roleModels.reasoning);
+                const esc = await this.applyModelToSession(sessionId, reasoningTarget);
                 if (esc) {
                   this.store.upsertTask({ sessionId, model: esc, escalatedModel: true });
                 }
@@ -1293,9 +2019,8 @@ export class DshAdapter {
             );
             continue;
           }
-          // Exhausted retries -> mark needsImmediateAction
           stopReason = 'verify-failed';
-          this.notify('DSH 指挥中心 · 自动验收未通过', `任务「${curTask.title || sessionId}」验收命令失败（退出码 ${vRes.exitCode}），已交由指挥 AI 介入。`);
+          this.notify('DSH 指挥中心 · 自动验收未通过', `任务「${curTask.title || sessionId}」验收命令失败（退出码 ${vRes.exitCode}），已交由指挥 AI 介入。`, `verify:${sessionId}`);
           break;
         }
 
@@ -1305,7 +2030,6 @@ export class DshAdapter {
       this.activeWaitSessions.delete(sessionId);
     }
 
-    // Compute file changes summary when turn settles
     let changes = null;
     const latestTask = this.store.getTask(sessionId);
     if ((status === 'idle' || status === 'budget-tripped') && latestTask?.cwd) {
@@ -1318,21 +2042,25 @@ export class DshAdapter {
 
     const fullState = await this.readSessionState(sessionId).catch(() => null);
     if (latestTask) {
-      const mKey = latestTask.model?.provider && latestTask.model?.model
-        ? `${latestTask.model.provider}/${latestTask.model.model}`
-        : '';
+      const mKey = toModelKey(latestTask.model);
       if (status === 'idle' && !stoppedEarly && (!verifyResult || verifyResult.passed)) {
         this.store.recordMetric({
           succeeded: 1,
           durationSec: fullState?.liveProgress?.elapsedSec || 0,
           modelKey: mKey,
+          immediate: true,
         });
-        this.notify('DSH 指挥中心 · 任务已完成', `「${latestTask.title || sessionId}」已完工${changes?.totalChanged ? `（改动 ${changes.totalChanged} 个文件）` : ''}，等待验收。`);
+        this.notify(
+          'DSH 指挥中心 · 任务已完成',
+          `「${latestTask.title || sessionId}」已完工${changes?.totalChanged ? `（改动 ${changes.totalChanged} 个文件）` : ''}，等待验收。`,
+          `done:${sessionId}`,
+        );
       }
 
       this.store.upsertTask({
         sessionId,
         status,
+        pendingInput: status === 'input-required' ? (state?.pendingInput || { pending: true }) : null,
         autoContinueCount,
         stoppedEarly,
         stopReason,
@@ -1345,6 +2073,7 @@ export class DshAdapter {
           ? {
             kind: changes.kind,
             canRollback: changes.canRollback,
+            backupComplete: changes.backupComplete !== false,
             totalChanged: changes.totalChanged,
             addedCount: changes.added.length,
             modifiedCount: changes.modified.length,
@@ -1388,8 +2117,9 @@ export class DshAdapter {
     if (!cwd) {
       throw Object.assign(new Error(`No working directory recorded for session "${sessionId}"`), { statusCode: 404 });
     }
-    const vRes = await runVerifyCommand(cmd, cwd, this.store.config.verifyTimeoutSec || 120);
-    this.store.recordMetric({ verifyPassed: vRes.passed ? 1 : 0, verifyFailed: vRes.passed ? 0 : 1 });
+    const timeoutSec = task?.verifyTimeoutSec || this.store.config.verifyTimeoutSec || 120;
+    const vRes = await runVerifyCommand(cmd, cwd, timeoutSec);
+    this.store.recordMetric({ verifyPassed: vRes.passed ? 1 : 0, verifyFailed: vRes.passed ? 0 : 1, immediate: true });
     if (task) {
       this.store.upsertTask({ sessionId, verifyCommand: cmd, verifyResult: { ...vRes, attempts: (task.verifyResult?.attempts || 0) + 1 } });
     }
@@ -1400,11 +2130,11 @@ export class DshAdapter {
     const existing = this.store.getTask(sessionId);
     const changes = computeChanges(existing?.cwd || '', sessionId, this.store.checkpointsDir);
     if (existing && changes.available) {
-      this.store.upsertTask({
-        sessionId,
+      this.store.patchTaskInPlace(sessionId, {
         changesSummary: {
           kind: changes.kind,
           canRollback: changes.canRollback,
+          backupComplete: changes.backupComplete !== false,
           totalChanged: changes.totalChanged,
           addedCount: changes.added.length,
           modifiedCount: changes.modified.length,
@@ -1416,26 +2146,81 @@ export class DshAdapter {
     return { sessionId, ...changes };
   }
 
-  rollbackTask(sessionId) {
-    const result = rollbackCheckpoint(sessionId, this.store.checkpointsDir);
-    this.store.recordMetric({ rolledBack: 1 });
+  getTaskDiff(sessionId, options = {}) {
+    const existing = this.store.getTask(sessionId);
+    const diffRes = computeUnifiedDiff(existing?.cwd || '', sessionId, this.store.checkpointsDir, options);
+    return { sessionId, ...diffRes };
+  }
+
+  rollbackTask(sessionId, options = {}) {
+    const result = rollbackCheckpoint(sessionId, this.store.checkpointsDir, options);
+    this.store.recordMetric({ rolledBack: 1, immediate: true });
     const existing = this.store.getTask(sessionId);
     if (existing) {
-      this.store.upsertTask({
-        sessionId,
-        status: 'rolled-back',
-        changesSummary: {
-          kind: result.kind,
-          canRollback: true,
-          totalChanged: 0,
-          addedCount: 0,
-          modifiedCount: 0,
-          deletedCount: 0,
-          files: [],
-        },
-      });
+      if (result.selective) {
+        // Recompute remaining changes after selective file rollback
+        const after = computeChanges(existing.cwd || '', sessionId, this.store.checkpointsDir);
+        this.store.upsertTask({
+          sessionId,
+          changesSummary: after.available
+            ? {
+              kind: after.kind,
+              canRollback: after.canRollback,
+              backupComplete: after.backupComplete !== false,
+              totalChanged: after.totalChanged,
+              addedCount: after.added.length,
+              modifiedCount: after.modified.length,
+              deletedCount: after.deleted.length,
+              files: [...after.added.map((f) => `+ ${f}`), ...after.modified.map((f) => `~ ${f}`), ...after.deleted.map((f) => `- ${f}`)].slice(0, 20),
+            }
+            : existing.changesSummary,
+        });
+      } else {
+        this.store.upsertTask({
+          sessionId,
+          status: 'rolled-back',
+          changesSummary: {
+            kind: result.kind,
+            canRollback: true,
+            backupComplete: result.backupComplete !== false,
+            totalChanged: 0,
+            addedCount: 0,
+            modifiedCount: 0,
+            deletedCount: 0,
+            files: [],
+          },
+        });
+      }
     }
+    this.emitSessionEvent(sessionId, {
+      type: 'rollback',
+      selective: Boolean(result.selective),
+      summary: result.selective
+        ? `已按文件回滚 ${result.filesAffected?.length || 0} 个文件`
+        : '已全量回滚至派单前检查点',
+    });
     return { sessionId, ...result };
+  }
+
+  getCheckpointsStatus() {
+    const usage = getCheckpointsDiskUsage(this.store.checkpointsDir);
+    return {
+      maxCount: this.store.config.checkpointMaxCount ?? 20,
+      maxTotalMb: this.store.config.checkpointMaxTotalMb ?? 200,
+      ...usage,
+    };
+  }
+
+  runCheckpointsGc({ maxCount, maxTotalMb, forceAll = false } = {}) {
+    const keepIds = this.store.tasks
+      .filter((t) => ['running', 'input-required', 'queued'].includes(t.status))
+      .map((t) => t.sessionId);
+    const res = gcCheckpoints(this.store.checkpointsDir, {
+      maxCount: forceAll ? 0 : (maxCount ?? this.store.config.checkpointMaxCount ?? 20),
+      maxTotalMb: forceAll ? 1 : (maxTotalMb ?? this.store.config.checkpointMaxTotalMb ?? 200),
+      keepSessionIds: keepIds,
+    });
+    return res;
   }
 
   async getSessionMessages(sessionId, limit = 30) {
@@ -1492,12 +2277,20 @@ export class DshAdapter {
   }
 
   async nudgeSession(sessionId, customPrompt = '') {
+    const existing = this.store.getTask(sessionId);
+    if (existing?.budgetTripped) {
+      throw Object.assign(new Error(`Session "${sessionId}" is budget-tripped (${existing.budgetTripReason}); cannot nudge without resetBudget`), { statusCode: 400 });
+    }
+    const budgetCheck = await this.enforceBudgetIfNeeded(sessionId);
+    if (budgetCheck.tripped) {
+      throw Object.assign(new Error(`Budget tripped before nudge: ${budgetCheck.reason}`), { statusCode: 400 });
+    }
+
     this.cancelledSessions.delete(sessionId);
     const text = (typeof customPrompt === 'string' && customPrompt.trim())
       ? customPrompt.trim()
       : AUTO_CONTINUE_NUDGE;
     const stateBefore = await this.readSessionState(sessionId);
-    const existing = this.store.getTask(sessionId);
     const nextCount = (existing?.autoContinueCount || 0) + 1;
     this.store.recordMetric({ autoContinues: 1 });
     await this.sendPromptContentToSession(sessionId, [{ type: 'text', text }], `nudge_${randomUUID()}`, 'queue');
@@ -1512,6 +2305,7 @@ export class DshAdapter {
         turns: (existing.turns || 0) + 1,
       });
     }
+    this.emitSessionEvent(sessionId, { type: 'nudge', summary: `已发送续推指令 #${nextCount}` });
     return { sessionId, nudged: true, autoContinueCount: nextCount, afterSeq: stateBefore.cursor };
   }
 
@@ -1526,20 +2320,42 @@ export class DshAdapter {
     try {
       const st = await this.readSessionState(sessionId);
       if (st.running) return false;
-      const hist = await this.getSessionMessages(sessionId, 4);
-      const lastMsg = [...(hist.messages || [])].reverse().find((m) => m.role === 'assistant');
+
+      // Skip background auto-continue if the turn failed with a recoverable upstream error (429/5xx)
+      const turnErr = await this.inspectTurnErrorAfterSeq(sessionId, task.lastAfterSeq ?? -1);
+      if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
+        this.circuitBreaker.recordFailure(toModelKey(task.model), turnErr, this.store.config.modelCooldownSec ?? 240);
+        this.logger?.info?.(`[dsh-commander] skipping background auto-continue on ${sessionId} due to recoverable error: ${turnErr.slice(0, 100)}`);
+        return false;
+      }
+
+      const hist = await this.getSessionMessages(sessionId, 6);
+      const msgs = hist.messages || [];
+      const newest = msgs[msgs.length - 1];
+      if (newest && newest.role === 'error') {
+        return false;
+      }
+      const lastMsg = [...msgs].reverse().find((m) => m.role === 'assistant');
       const check = detectPrematureStop(lastMsg?.text || '', st.pendingInput);
       if (check.doneMarker) {
         this.store.upsertTask({ sessionId, doneMarkerSeen: true, stoppedEarly: false });
         return false;
       }
       if (check.premature && check.reason !== 'input-required') {
+        const budgetCheck = await this.enforceBudgetIfNeeded(sessionId);
+        if (budgetCheck.tripped) return false;
         this.logger?.info?.(`[dsh-commander] background watchdog nudging ${sessionId} (${check.reason})`);
         await this.nudgeSession(sessionId);
         return true;
       }
       if (check.premature) {
-        this.store.upsertTask({ sessionId, stoppedEarly: true, stopReason: check.reason });
+        this.store.upsertTask({
+          sessionId,
+          status: check.reason === 'input-required' ? 'input-required' : task.status,
+          pendingInput: st.pendingInput || null,
+          stoppedEarly: true,
+          stopReason: check.reason,
+        });
       }
     } catch (err) {
       this.logger?.warn?.(`[dsh-commander] background auto-continue check failed for ${sessionId}: ${String(err)}`);
@@ -1553,12 +2369,31 @@ export class DshAdapter {
       throw Object.assign(new Error('DSH sessionController.cancel is unavailable'), { statusCode: 503 });
     }
     this.cancelledSessions.add(sessionId);
+    this.releaseDeferredLock(sessionId);
     const result = sessionController.cancel({ sessionId });
     const existing = this.store.getTask(sessionId);
     if (existing && existing.status !== 'budget-tripped') {
       this.store.upsertTask({ sessionId, status: 'cancelled' });
     }
+    this.emitSessionEvent(sessionId, { type: 'cancelled', summary: '会话已中止' });
     return { sessionId, cancelled: Boolean(result?.accepted ?? true) };
+  }
+
+  async deleteSession(sessionId) {
+    const { sessionController } = this.getServices();
+    if (!sessionController || typeof sessionController.delete !== 'function') {
+      throw Object.assign(new Error('DSH sessionController.delete is unavailable'), { statusCode: 503 });
+    }
+    this.cancelledSessions.add(sessionId);
+    try {
+      await sessionController.delete({ sessionId });
+    } catch (err) {
+      throw Object.assign(new Error(`Failed to delete session "${sessionId}": ${String(err)}`), { statusCode: 400 });
+    }
+    this.store.deleteTask(sessionId);
+    deleteCheckpoint(sessionId, this.store.checkpointsDir);
+    this.cleanupSessionMemory(sessionId);
+    return { sessionId, deleted: true };
   }
 
   async listTasksWithLiveStatus() {
@@ -1573,11 +2408,11 @@ export class DshAdapter {
       if (agent) {
         liveStatus = agent.status === 'running'
           ? 'running'
-          : (['rolled-back', 'budget-tripped', 'cancelled'].includes(t.status) ? t.status : 'idle');
+          : (['rolled-back', 'budget-tripped', 'cancelled', 'input-required'].includes(t.status) ? t.status : 'idle');
       } else if (t.status === 'running') {
         liveStatus = 'idle';
       }
-      if (liveStatus !== t.status && !['cancelled', 'rolled-back', 'budget-tripped'].includes(t.status)) {
+      if (liveStatus !== t.status && !['cancelled', 'rolled-back', 'budget-tripped', 'input-required'].includes(t.status)) {
         t.status = liveStatus;
         changed = true;
       }
@@ -1588,9 +2423,11 @@ export class DshAdapter {
       const lastActivityAgoSec = Math.max(0, Math.round((now - lastActMs) / 1000));
       const isStalled = liveStatus === 'running' && (now - lastActMs) >= stallMs;
 
-      if (isStalled && !this.stalledNotified.has(t.sessionId)) {
+      if (!isStalled) {
+        this.stalledNotified.delete(t.sessionId);
+      } else if (!this.stalledNotified.has(t.sessionId)) {
         this.stalledNotified.add(t.sessionId);
-        this.notify('DSH 指挥中心 · 疑似卡死提醒', `任务「${t.title || t.sessionId}」已无响应 ${lastActivityAgoSec} 秒，建议查看或介入。`);
+        this.notify('DSH 指挥中心 · 疑似卡死提醒', `任务「${t.title || t.sessionId}」已无响应 ${lastActivityAgoSec} 秒，建议查看或介入。`, `stall:${t.sessionId}`);
       }
 
       return {
@@ -1602,7 +2439,7 @@ export class DshAdapter {
       };
     });
 
-    if (changed) this.store.persistTasks();
+    if (changed) this.store.scheduleTasksPersist(600);
     return tasks;
   }
 }

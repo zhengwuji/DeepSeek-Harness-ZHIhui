@@ -12,23 +12,29 @@ function extractToolAndUsage(event) {
   let toolInc = 0;
   let inTok = 0;
   let outTok = 0;
+  let textSnippet = '';
 
   const msg = event?.data?.message ?? event?.data;
   const content = msg?.content;
   if (Array.isArray(content)) {
     for (const block of content) {
-      if (block && (block.type === 'tool_use' || block.type === 'tool-call')) {
+      if (!block || typeof block !== 'object') continue;
+      if (block.type === 'tool_use' || block.type === 'tool-call') {
         toolName = block.name || block.toolName || toolName;
         toolInc += 1;
+      } else if (block.type === 'text' && typeof block.text === 'string' && !textSnippet) {
+        textSnippet = block.text.trim().slice(0, 140);
       }
     }
+  } else if (typeof content === 'string') {
+    textSnippet = content.trim().slice(0, 140);
   }
   const usage = msg?.usage ?? event?.data?.usage;
   if (usage && typeof usage === 'object') {
     inTok = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
     outTok = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
   }
-  return { toolName, toolInc, inTok, outTok };
+  return { toolName, toolInc, inTok, outTok, textSnippet };
 }
 
 export function apply(ctx) {
@@ -59,7 +65,8 @@ export function apply(ctx) {
       const existing = store.getTask(agent.id);
       if (!existing) return;
       const nextStatus = status === 'running' ? 'running' : 'idle';
-      if (existing.status !== nextStatus && !['budget-tripped', 'rolled-back', 'cancelled'].includes(existing.status)) {
+      adapter.onSessionStatusChanged(agent.id, nextStatus);
+      if (existing.status !== nextStatus && !['budget-tripped', 'rolled-back', 'cancelled', 'input-required'].includes(existing.status)) {
         store.upsertTask({
           sessionId: agent.id,
           status: nextStatus,
@@ -98,12 +105,20 @@ export function apply(ctx) {
         return;
       }
       if (event?.type === 'assistant/message') {
-        const { toolName, toolInc, inTok, outTok } = extractToolAndUsage(event);
+        const { toolName, toolInc, inTok, outTok, textSnippet } = extractToolAndUsage(event);
         const updated = store.touchTaskActivity(sid, {
           ...(toolName ? { lastToolName: toolName } : {}),
           toolCallCount: (existing.toolCallCount || 0) + toolInc,
           inputTokens: (existing.inputTokens || 0) + inTok,
           outputTokens: (existing.outputTokens || 0) + outTok,
+        });
+        adapter.emitSessionEvent(sid, {
+          type: toolName ? 'tool' : 'assistant',
+          toolName,
+          toolCallCount: updated?.toolCallCount || 0,
+          inputTokens: updated?.inputTokens || 0,
+          outputTokens: updated?.outputTokens || 0,
+          summary: toolName ? `调用工具 ${toolName}` : (textSnippet || '输出回复'),
         });
         if (inTok > 0 || outTok > 0) {
           const mKey = existing.model?.provider && existing.model?.model
@@ -116,11 +131,16 @@ export function apply(ctx) {
         }
       } else {
         store.touchTaskActivity(sid, {});
+        adapter.emitSessionEvent(sid, {
+          type: event?.type || 'activity',
+          summary: event?.type || 'activity',
+        });
       }
     });
   }
 
   ctx.effect(() => () => {
+    adapter.dispose();
     void bridge.stop();
   }, 'dsh-commander: stop local bridge');
 }

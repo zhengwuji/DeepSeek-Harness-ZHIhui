@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio server for DSH Commander (v2.2.0).
+ * Zero-dependency MCP stdio server for DSH Commander (v2.4.0).
  * Connects to the local DSH Desktop `dsh-commander` plugin bridge
  * via `%APPDATA%/dsh-desktop/harness/dsh-commander/bridge.json`.
  */
@@ -9,28 +9,30 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER_NAME = 'dsh-commander';
-const SERVER_VERSION = '2.2.0';
+const SERVER_VERSION = '2.4.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 const FALLBACK_WORKFLOW_PROMPT = [
   '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】',
   '1. 尊重用户预选模型：派单前先调用 dsh_status 确认 DSH 在线及用户手动选好的接单模型与角色模型；调用 dsh_dispatch_task 时不要随意覆盖 provider/model（可按需传 role: coding/vision/reasoning）。',
   '2. 清晰派单并防打扰用户桌面：整理明确的目标、项目目录、技术约束与验收标准（如有参考截图用 images 透传，如有构建/单测命令用 verifyCommand 走自动验收门禁），派发给 DSH 执行并明确要求无头/命令行/后台接口自测，严禁抢占用户鼠标、键盘或正常使用中的窗口焦点。',
-  '3. 全程盯紧防中途偷停：开启自动续推监工（autoContinue）；若 DSH 单轮超时仍在跑就立刻继续 dsh_wait_session；若 DSH 没做完就提前停步或反问“是否继续”，必须第一时间发 dsh_followup_task 或 dsh_nudge_session 催它做完，绝不搁置。',
-  '4. 独立审核与无打扰实测：DSH 全部做完后，结合 verifyResult、dsh_get_changes 改动摘要与 dsh_get_session 记录亲自审查产出代码并运行真实无打扰实测，严禁未经检查直接转交半成品。',
-  '5. 不对就打回返工：发现 Bug、报错、遗漏或未达预期时，列出具体问题清单与复现证据，通过 dsh_followup_task 打回让 DSH 继续修改并复审（建议最多 2–3 轮；若改乱可用 dsh_rollback_task 回滚到检查点）。',
+  '3. 全程盯紧防中途偷停与卡审批：开启自动续推监工（autoContinue）；若 DSH 单轮超时仍在跑就立刻继续 dsh_wait_session；若遇 input-required 等待审批/提问可用 dsh_respond_input 远程批复；若提前停步或反问“是否继续”，立即发 dsh_followup_task 或 dsh_nudge_session 催完。',
+  '4. 独立审核与无打扰实测：DSH 全部做完后，结合 verifyResult、dsh_get_changes / dsh_get_diff 补丁与 dsh_get_session 记录亲自审查产出代码并运行真实无打扰实测，严禁未经检查直接转交半成品。',
+  '5. 不对就打回返工：发现 Bug、报错、遗漏或未达预期时，列出具体问题清单与复现证据，通过 dsh_followup_task 打回让 DSH 继续修改并复审（建议最多 2–3 轮；若局部改乱可用 dsh_rollback_task 支持单文件或全量回滚到检查点）。',
   '6. 实在没办法再亲自兜底：只有当 DSH 多轮修改仍无法解决关键难题、触发预算熔断或陷入死循环时，才由指挥端 AI 亲自出手修复完善并重测。',
   '7. 全部测通后再交付：确保最终产品完整可用、无报错且符合需求后，再向用户交付成品并简明汇报实测结果。',
 ].join('\n');
 
 const TURN_DONE_REMINDER =
-  'DSH 已完成本轮执行。按用户协同规范：先确认是否已彻底完成全部目标（若未做完或仍在问“是否继续”，立即调用 dsh_followup_task/dsh_nudge_session 催它继续）；若已全部完成，请结合 verifyResult 与 changes 改动摘要亲自审核并执行无打扰真实实测（禁止抢鼠键/窗口），发现问题就打回返工，多轮改不好再亲自兜底完善，测通后交付。';
+  'DSH 已完成本轮执行。请先确认是否已彻底完成目标（未做完或仍在问“是否继续”立即调用 dsh_followup_task/dsh_nudge_session 催完）；若已完成，请用 dsh_get_diff / dsh_get_changes 与 verifyResult 亲自审核并无打扰实测，发现问题打回返工，多轮修不好再亲自兜底。';
 
 const EARLY_STOP_URGENT_REMINDER =
-  '【紧急提醒：DSH 提前停步 / 验收失败 / 预算熔断 / 等待确认！】请立刻检查返回中的 stopReason / verifyResult / budgetTripReason / assistantText：若未完工就停步则马上发 dsh_followup_task 或 dsh_nudge_session 催干完；若验收屡次失败或触发预算熔断，请决定是否由你亲自接手兜底修复！';
+  '【紧急提醒：DSH 提前停步 / 验收失败 / 预算熔断 / 等待审批！】请立刻检查 stopReason / pendingInput / verifyResult / budgetTripReason：若为 input-required 可用 dsh_respond_input 远程批复；若提前停步马上发 dsh_followup_task/dsh_nudge_session；若验收屡败或预算熔断，请决定是否亲自接手兜底。';
 
 const STILL_RUNNING_REMINDER =
   'DSH 仍在执行中（单次等待超时）。请立即继续调用 dsh_wait_session 盯紧进度（若 liveProgress.isStalled 为 true 则检查并介入），不要中途放弃监控。';
+
+const inFlightControllers = new Map();
 
 function resolveBridgeFile() {
   if (process.env.DSH_COMMANDER_BRIDGE_FILE) return path.resolve(process.env.DSH_COMMANDER_BRIDGE_FILE);
@@ -48,9 +50,14 @@ function loadBridgeInfo() {
   return parsed;
 }
 
-async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000) {
+async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000, externalSignal = null) {
   const bridge = loadBridgeInfo();
   const ac = new AbortController();
+  const onExtAbort = () => ac.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) throw new Error('请求已被客户端取消');
+    externalSignal.addEventListener('abort', onExtAbort, { once: true });
+  }
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     const resp = await fetch(`${bridge.url}${endpoint}`, {
@@ -68,6 +75,7 @@ async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000
     if (!resp.ok || data.ok === false) throw new Error(data.error || `DSH bridge returned HTTP ${resp.status}`);
     return data;
   } catch (err) {
+    if (externalSignal?.aborted) throw new Error('请求已被客户端取消');
     if (err?.name === 'AbortError') throw new Error(`调用 DSH 桥接超时 (${Math.round(timeoutMs / 1000)}s)`);
     if (err?.cause?.code === 'ECONNREFUSED' || String(err).includes('ECONNREFUSED')) {
       throw new Error(`无法连接到 DSH Desktop 桥接服务 (${bridge.url})，请确认 DSH Desktop 正在运行。`);
@@ -75,7 +83,66 @@ async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000
     throw err;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExtAbort);
   }
+}
+
+/**
+ * Subscribe to the bridge SSE stream for a session and forward events as MCP `notifications/progress`.
+ * Returns a stop() function that cleanly aborts the SSE connection.
+ */
+function startSseProgressBridge(sessionId, progressToken) {
+  if (!sessionId || progressToken === undefined || progressToken === null) {
+    return () => {};
+  }
+  const ac = new AbortController();
+  let step = 0;
+
+  (async () => {
+    try {
+      const bridge = loadBridgeInfo();
+      const resp = await fetch(`${bridge.url}/v1/session/${encodeURIComponent(sessionId)}/stream`, {
+        headers: { Authorization: `Bearer ${bridge.token}` },
+        signal: ac.signal,
+      });
+      if (!resp.ok || !resp.body) return;
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = chunk.split('\n').find((l) => l.startsWith('data:'));
+          if (!dataLine) continue;
+          try {
+            const ev = JSON.parse(dataLine.slice(5).trim());
+            if (ev.replayed) continue;
+            step += 1;
+            writeMessage({
+              jsonrpc: '2.0',
+              method: 'notifications/progress',
+              params: {
+                progressToken,
+                progress: step,
+                message: `[${ev.type || 'activity'}] ${ev.summary || ev.toolName || ev.status || ''}`.trim(),
+              },
+            });
+          } catch { /* ignore malformed frame */ }
+        }
+      }
+    } catch {
+      // ignore stream abort/errors
+    }
+  })();
+
+  return () => {
+    try { ac.abort(); } catch { /* ignore */ }
+  };
 }
 
 async function loadLiveWorkflowPrompt() {
@@ -90,58 +157,46 @@ const TOOLS = [
   {
     name: 'dsh_status',
     description:
-      '检查本机 DSH Desktop 远程指挥桥接状态、用户手动选好的接单模型、角色模型、备用模型链、自动验收门禁、预算熔断、并行槽位、协同工作流规范（workflowPrompt）及近期派单任务实时进度。派单前必须先调用本工具。',
+      '检查本机 DSH Desktop 远程指挥桥接状态、用户手动选好的接单模型、角色模型、备用模型链、模型健康度断路器、检查点占用、自动验收门禁、预算熔断、并行槽位、协同工作流规范（workflowPrompt）及近期派单任务实时进度。派单前必须先调用本工具。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'dsh_get_stats',
-    description: '获取今日与近 7 天的派单次数、Token 消耗、验收通过/失败数、自动续推次数、熔断次数、各模型消耗分布及当前并发状态。',
+    description: '获取指挥中心今日与近 7 天统计看板（派单数、完成数、Token 消耗、估算费用、验收通过率、自动续推次数、预算熔断次数、按模型分布与检查点占用）。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'dsh_list_models',
-    description: '查看 DSH Desktop 中已配置的提供方和模型目录（含是否支持视觉图片输入），以及当前生效的接单模型、角色模型与备用链。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: '可选过滤词（按 provider 或 model ID 模糊匹配）。' },
-        limit: { type: 'integer', description: '最多返回的模型条目数（默认 40）。' },
-      },
-      additionalProperties: false,
-    },
+    description: '列出 DSH Desktop 可用模型目录（含视觉识图支持标记、推理强度及健康度断路器状态）、当前主/备/角色模型配置。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'dsh_list_workspaces',
-    description: '列出 DSH Desktop 已配置的工作区列表（id/title/path）以及可用的权限预设档位。',
-    inputSchema: {
-      type: 'object',
-      properties: { query: { type: 'string', description: '可选工作区名称或路径关键词过滤。' } },
-      additionalProperties: false,
-    },
+    description: '列出 DSH Desktop 已有工作区（含项目路径与 ID）及可用权限预设列表。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'dsh_dispatch_task',
     description:
-      '向 DSH Desktop 派发开发/制作/修改任务。默认严格使用用户选好的模型（支持 role 路由、视觉自动切换、遇错自动切备用链），派单前自动建立检查点，支持 images 截图透传、verifyCommand 自动验收门禁（失败自动把报错打回给 DSH 修）、防中途偷停自动续推和同目录防冲突串行锁。',
+      '向 DSH Desktop 派发开发/修改任务。默认严格使用用户在 DSH 界面手动选定的模型（支持 role: coding/vision/reasoning 与项目级 Profile 自动覆盖）。支持 images 截图透传、verifyCommand 自动验收门禁（Windows 原生兼容 &&）、自动检查点、防偷停自动续推监工、模型健康断路器自动绕行冷却模型。',
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: '简短清晰的任务标题。' },
-        prompt: { type: 'string', description: '完整任务指令（包含目标、目录、技术约束、交付物和验收标准）。' },
-        cwd: { type: 'string', description: '目标项目绝对路径（自动匹配既有工作区，同目录自动防冲突排队）。' },
-        workspaceId: { type: 'string', description: '可选：直接指定 DSH 工作区 ID（与 cwd 二选一）。' },
-        sessionId: { type: 'string', description: '可选：复用已有 DSH 会话；省略则新建会话。' },
-        images: { type: 'array', items: { type: 'string' }, description: '可选：本地参考截图绝对路径数组（最多 4 张，png/jpg/webp/gif）。' },
-        role: { type: 'string', enum: ['coding', 'vision', 'reasoning'], description: '可选：按任务角色使用用户在指挥中心绑定的对应角色模型（未绑定则沿用主模型）。' },
-        verifyCommand: { type: 'string', description: '可选：DSH 完工后自动在后台无打扰执行的验收命令（如 "npm run build && npm test"），失败将自动把真实报错打回给 DSH 修复！' },
-        maxVerifyRetries: { type: 'integer', description: '可选：验收失败自动打回 DSH 修复的最大次数（0–5，默认跟随指挥中心配置）。' },
-        permissionPreset: { type: 'string', description: '可选：权限预设；省略则按 DSH 指挥中心配置。' },
-        provider: { type: 'string', description: '仅当用户明确要求临时覆盖模型时才填；默认留空。' },
-        model: { type: 'string', description: '仅当用户明确要求临时覆盖模型时才填；默认留空。' },
-        reasoningEffort: { type: 'string', description: '可选推理强度覆盖；默认留空。' },
-        wait: { type: 'boolean', description: '是否等待本轮执行完成（默认 true）。' },
-        autoContinue: { type: 'boolean', description: '是否开启防中途偷停自动续推监工（默认跟随配置 true）。' },
-        timeoutSec: { type: 'integer', description: 'wait=true 时的等待超时秒数（默认 180，最大 300）。' },
+        prompt: { type: 'string', description: '发给 DSH 的完整任务需求、技术约束、禁止抢鼠键/窗口约束与验收标准。' },
+        cwd: { type: 'string', description: '目标项目本地绝对路径（如 F:\\源码\\my-app）。' },
+        workspaceId: { type: 'string', description: '可选：DSH 已有工作区 ID（与 cwd 二选一）。' },
+        title: { type: 'string', description: '可选：会话标题（留空则自动根据 prompt 智能提炼）。' },
+        role: { type: 'string', enum: ['coding', 'vision', 'reasoning'], description: '可选：按任务类型自动路由到用户绑定的角色模型。' },
+        images: { type: 'array', items: { type: 'string' }, description: '可选：本地参考截图绝对路径数组（最多 4 张，支持 png/jpg/webp/gif）。' },
+        verifyCommand: { type: 'string', description: '可选：DSH 完工后自动在后台无打扰执行的验收命令（如 npm run build && npm test），失败将把报错自动打回 DSH 修复。' },
+        maxVerifyRetries: { type: 'number', description: '可选：验收失败自动打回 DSH 修复的最大次数（0-5，默认读 Profile 或面板配置）。' },
+        wait: { type: 'boolean', description: '是否等待 DSH 执行并完成自动验收，默认 true。' },
+        autoContinue: { type: 'boolean', description: '是否启用防中途偷停自动续推监工，默认 true。' },
+        timeoutSec: { type: 'number', description: '最长等待秒数（5-300，默认 180）。' },
+        permissionPreset: { type: 'string', description: '可选：覆盖默认权限预设。' },
+        provider: { type: 'string', description: '仅在用户明确要求临时覆盖模型时填写，默认留空。' },
+        model: { type: 'string', description: '仅在用户明确要求临时覆盖模型时填写，默认留空。' },
+        reasoningEffort: { type: 'string', description: '可选：覆盖推理强度。' },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -150,29 +205,37 @@ const TOOLS = [
   {
     name: 'dsh_dispatch_batch',
     description:
-      '批量派发多个独立任务给 DSH Desktop：不同项目目录（cwd）自动并发执行（受最大并发数保护），相同目录自动串行排队防改冲突，支持统一等待全部完成并汇总结果。',
+      '一次派发多个任务（最多 10 个）。不同目录并发执行，同目录默认串行排队防覆盖；设置 isolateWorktree=true 时可为同一 Git 仓库自动创建独立 worktree 并行开发与验收。',
     inputSchema: {
       type: 'object',
       properties: {
+        wait: { type: 'boolean', description: '是否等待全部任务完成，默认 true。' },
+        isolateWorktree: { type: 'boolean', description: '可选：为同仓库并行任务自动创建独立 Git worktree 隔离分支并发执行，默认 false。' },
         tasks: {
           type: 'array',
-          description: '任务数组（最多 10 个），每项字段与 dsh_dispatch_task 相同（title/prompt/cwd/verifyCommand/role/images 等）。',
+          description: '子任务列表（1-10 个）。',
           items: {
             type: 'object',
             properties: {
-              title: { type: 'string' },
               prompt: { type: 'string' },
               cwd: { type: 'string' },
               workspaceId: { type: 'string' },
+              title: { type: 'string' },
               role: { type: 'string', enum: ['coding', 'vision', 'reasoning'] },
-              verifyCommand: { type: 'string' },
               images: { type: 'array', items: { type: 'string' } },
-              timeoutSec: { type: 'integer' },
+              verifyCommand: { type: 'string' },
+              maxVerifyRetries: { type: 'number' },
+              autoContinue: { type: 'boolean' },
+              permissionPreset: { type: 'string' },
+              provider: { type: 'string' },
+              model: { type: 'string' },
+              reasoningEffort: { type: 'string' },
+              timeoutSec: { type: 'number' },
+              wait: { type: 'boolean' },
             },
             required: ['prompt'],
           },
         },
-        wait: { type: 'boolean', description: '是否等待本批全部任务执行完成（默认 true）。' },
       },
       required: ['tasks'],
       additionalProperties: false,
@@ -180,14 +243,31 @@ const TOOLS = [
   },
   {
     name: 'dsh_wait_session',
-    description: '等待指定 DSH 会话完成当前轮次（含自动续推与自动验收门禁），返回最新回复、实时进度、验收结果与改动摘要。',
+    description: '等待指定 DSH 会话完成当前执行（含实时进度流转发、防偷停自动续推与自动验收门禁）。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'DSH 会话 ID。' },
-        afterSeq: { type: 'integer', description: '可选：仅收集该 seq 之后的助手输出。' },
-        verifyCommand: { type: 'string', description: '可选：覆盖本次等待结束后的自动验收命令。' },
-        timeoutSec: { type: 'integer', description: '等待超时秒数（默认 180，最大 300）。' },
+        afterSeq: { type: 'number', description: '可选：从此事件序号后收集输出。' },
+        verifyCommand: { type: 'string', description: '可选：本次等待结束后的验收命令。' },
+        timeoutSec: { type: 'number', description: '最长等待秒数（5-300，默认 180）。' },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_respond_input',
+    description: '远程审批或回复处于 input-required 状态的 DSH 会话（批准/拒绝工具权限申请，或发送文本回复让任务继续无人值守执行）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'DSH 会话 ID。' },
+        decision: { type: 'string', enum: ['approve', 'deny', 'always', 'reply'], description: '审批决策（approve/deny/always）或普通文字回复（reply）。' },
+        reply: { type: 'string', description: '可选：回复内容或拒绝理由。' },
+        requestId: { type: 'string', description: '可选：待审批项 ID（留空自动匹配当前 pendingInput）。' },
+        wait: { type: 'boolean', description: '批复后是否等待本轮继续执行完成，默认 false。' },
+        timeoutSec: { type: 'number', description: 'wait=true 时的最长等待秒数（默认 120）。' },
       },
       required: ['sessionId'],
       additionalProperties: false,
@@ -195,12 +275,12 @@ const TOOLS = [
   },
   {
     name: 'dsh_verify_task',
-    description: '在指定 DSH 会话对应的项目目录中，无打扰后台执行一次构建/测试验收命令（windowsHide），返回退出码、耗时与输出日志。',
+    description: '手动触发指定会话目录的后台无打扰验收命令（构建/测试/检查），不抢焦点，返回真实退出码与截断日志。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'DSH 会话 ID。' },
-        verifyCommand: { type: 'string', description: '可选：要运行的验收命令（省略则使用该任务或指挥中心默认验收命令）。' },
+        verifyCommand: { type: 'string', description: '可选：临时覆盖验收命令。' },
       },
       required: ['sessionId'],
       additionalProperties: false,
@@ -208,12 +288,12 @@ const TOOLS = [
   },
   {
     name: 'dsh_get_session',
-    description: '读取指定 DSH 会话的实时状态、当前模型、看门狗进度（elapsedSec/lastToolName/isStalled）及最近的消息与错误记录。',
+    description: '读取指定 DSH 会话的最新状态、实时进度（耗时/工具数/Token/是否疑似卡死）与近期对话记录。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'DSH 会话 ID。' },
-        limit: { type: 'integer', description: '最多返回最近多少条消息（默认 20，最大 100）。' },
+        limit: { type: 'number', description: '返回最近消息条数（1-100，默认 20）。' },
       },
       required: ['sessionId'],
       additionalProperties: false,
@@ -221,7 +301,7 @@ const TOOLS = [
   },
   {
     name: 'dsh_get_changes',
-    description: '查看指定 DSH 会话自派单前检查点以来的精确文件改动（新增/修改/删除列表与 diff 统计）。',
+    description: '获取指定 DSH 任务自派单前检查点以来的所有新增、修改、删除文件清单与 diff 统计（支持 Git 与非 Git 目录，兼容中文路径）。',
     inputSchema: {
       type: 'object',
       properties: { sessionId: { type: 'string', description: 'DSH 会话 ID。' } },
@@ -230,43 +310,131 @@ const TOOLS = [
     },
   },
   {
-    name: 'dsh_rollback_task',
-    description: '将指定 DSH 会话的目标目录一键安全回滚到派单前自动建立的检查点。',
+    name: 'dsh_get_diff',
+    description: '获取指定 DSH 任务的 Unified Diff 代码补丁预览（带长度截断保护与按文件过滤），便于指挥 AI 一步审核代码改动、节省逐文件读盘 Token。',
     inputSchema: {
       type: 'object',
-      properties: { sessionId: { type: 'string', description: '要回滚的 DSH 会话 ID。' } },
+      properties: {
+        sessionId: { type: 'string', description: 'DSH 会话 ID。' },
+        files: { type: 'array', items: { type: 'string' }, description: '可选：仅返回指定相对路径文件的 diff。' },
+        maxChars: { type: 'number', description: '可选：最大返回字符数（1000-64000，默认 16000）。' },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_rollback_task',
+    description: '将指定 DSH 任务回滚到派单前检查点。不传 files 时全量回滚；传入 files 数组时支持单文件粒度精准回滚。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'DSH 会话 ID。' },
+        files: { type: 'array', items: { type: 'string' }, description: '可选：仅回滚指定相对路径文件（留空则全量回滚）。' },
+      },
       required: ['sessionId'],
       additionalProperties: false,
     },
   },
   {
     name: 'dsh_switch_model',
-    description: '中途手动切换指定 DSH 会话所使用的 AI 模型（不修改全局默认模型）。',
+    description: '中途为指定 DSH 会话切换另一个 AI 模型（无需重开会话，保留已有上下文）。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'DSH 会话 ID。' },
-        provider: { type: 'string', description: '目标提供方 ID。' },
+        provider: { type: 'string', description: '目标模型提供方 ID。' },
         model: { type: 'string', description: '目标模型 ID。' },
-        reasoningEffort: { type: 'string', description: '可选推理强度。' },
+        reasoningEffort: { type: 'string', description: '可选：推理强度。' },
       },
       required: ['sessionId', 'provider', 'model'],
       additionalProperties: false,
     },
   },
   {
-    name: 'dsh_followup_task',
-    description: '向原 DSH 会话发送审核问题清单与返工要求（支持附带报错截图 images 与 verifyCommand；多轮返工时可自动升级至深思模型）。',
+    name: 'dsh_model_health',
+    description: '查看模型健康度断路器状态（哪些模型因 429/403/5xx 正在冷却），或手动复位单个/全部冷却中的模型。',
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', description: '原 DSH 会话 ID。' },
-        prompt: { type: 'string', description: '审核问题清单与具体返工要求。' },
-        images: { type: 'array', items: { type: 'string' }, description: '可选：附带报错或对比截图路径数组。' },
-        verifyCommand: { type: 'string', description: '可选：返工后自动运行的验收命令。' },
-        role: { type: 'string', enum: ['coding', 'vision', 'reasoning'], description: '可选：指定本轮返工的角色模型。' },
-        wait: { type: 'boolean', description: '是否等待本轮返工完成（默认 true）。' },
-        timeoutSec: { type: 'integer', description: 'wait=true 时的等待超时秒数（默认 180，最大 300）。' },
+        action: { type: 'string', enum: ['status', 'reset'], description: 'status=查看健康状态（默认），reset=手动复位冷却。' },
+        modelKey: { type: 'string', description: 'action=reset 时可选指定 provider/model；留空复位全部。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_manage_profiles',
+    description: '查询或配置项目/工作区级 Profile（为不同目录绑定独立 verifyCommand、角色模型、权限与预算；也可直接在项目根目录放 .dsh-commander.json）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'upsert', 'delete'], description: '操作类型，默认 list。' },
+        id: { type: 'string', description: 'action=delete 时的 Profile ID。' },
+        profile: {
+          type: 'object',
+          description: 'action=upsert 时的 Profile 对象。',
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            matchCwd: { type: 'string' },
+            workspaceId: { type: 'string' },
+            verifyCommand: { type: 'string' },
+            verifyTimeoutSec: { type: 'number' },
+            maxVerifyRetries: { type: 'number' },
+            permissionPreset: { type: 'string' },
+            provider: { type: 'string' },
+            model: { type: 'string' },
+            maxTaskTokens: { type: 'number' },
+            maxTaskDurationMin: { type: 'number' },
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_cleanup_checkpoints',
+    description: '查看检查点磁盘占用，或执行垃圾回收清理过期检查点快照（自动保护运行中的任务）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'gc'], description: 'status=查看占用（默认），gc=执行清理。' },
+        maxCount: { type: 'number', description: '可选：本次清理保留最大份数。' },
+        maxTotalMb: { type: 'number', description: '可选：本次清理最大总容量 MB。' },
+        forceAll: { type: 'boolean', description: '可选：清空全部非活跃检查点，默认 false。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_cleanup_worktree',
+    description: '列出或清理 dsh_dispatch_batch(isolateWorktree=true) 创建的隔离 Git Worktree 及临时分支。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'remove'], description: 'list=列出（默认），remove=清理指定 worktree。' },
+        id: { type: 'string', description: 'action=remove 时的 worktree ID。' },
+        worktreeRoot: { type: 'string', description: '可选：worktree 绝对路径。' },
+        deleteBranch: { type: 'boolean', description: '清理目录后是否同步删除临时分支，默认 false。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_followup_task',
+    description: '向已有 DSH 会话发送打回返工、报错日志或追加开发指令；第 2 轮起若配置了疑难深思模型将自动升级。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '已有 DSH 会话 ID。' },
+        prompt: { type: 'string', description: '问题清单、报错日志或追加指令。' },
+        images: { type: 'array', items: { type: 'string' }, description: '可选：补充问题截图路径数组。' },
+        verifyCommand: { type: 'string', description: '可选：更新本轮验收命令。' },
+        role: { type: 'string', enum: ['coding', 'vision', 'reasoning'], description: '可选：指定本轮角色模型。' },
+        resetBudget: { type: 'boolean', description: '可选：若会话此前触发预算熔断，传 true 追加 3 轮宽限继续执行。' },
+        wait: { type: 'boolean', description: '是否等待本轮完成，默认 true。' },
+        timeoutSec: { type: 'number', description: '最长等待秒数（5-300，默认 180）。' },
       },
       required: ['sessionId', 'prompt'],
       additionalProperties: false,
@@ -274,12 +442,12 @@ const TOOLS = [
   },
   {
     name: 'dsh_nudge_session',
-    description: '立即催促停下来或暂停等待确认的 DSH 会话继续把剩余任务一口气做完（防中途偷停）。',
+    description: '催促提前停步的 DSH 会话继续把剩余任务做完（不需重写完整需求）。',
     inputSchema: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'DSH 会话 ID。' },
-        prompt: { type: 'string', description: '可选：自定义催促/继续指令；留空则用默认防偷停续推指令。' },
+        prompt: { type: 'string', description: '可选：自定义催促指令，留空使用内置标准续推指令。' },
       },
       required: ['sessionId'],
       additionalProperties: false,
@@ -287,10 +455,20 @@ const TOOLS = [
   },
   {
     name: 'dsh_cancel_session',
-    description: '立即停止正在运行的 DSH 会话。',
+    description: '中止正在执行的 DSH 会话。',
     inputSchema: {
       type: 'object',
-      properties: { sessionId: { type: 'string', description: '要停止的 DSH 会话 ID。' } },
+      properties: { sessionId: { type: 'string', description: 'DSH 会话 ID。' } },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_delete_session',
+    description: '彻底删除指定 DSH 会话记录（连同 DSH 左侧栏列表、指挥中心记录与本地检查点快照一并移除）。',
+    inputSchema: {
+      type: 'object',
+      properties: { sessionId: { type: 'string', description: '要删除的 DSH 会话 ID。' } },
       required: ['sessionId'],
       additionalProperties: false,
     },
@@ -300,98 +478,103 @@ const TOOLS = [
 const PROMPTS = [
   {
     name: 'dsh_commander_workflow',
-    description: '获取用户配置在 DSH 指挥中心的协同工作流规范。',
+    description: '读取用户在 DSH 指挥中心设置的协同工作流规范（派单、防偷停、远程审批、自动验收、审核、打回返工、兜底交付）。',
     arguments: [],
   },
 ];
 
 function attachNextStepReminder(res) {
-  if (!res) return res;
+  if (!res || typeof res !== 'object') return res;
   if (res.needsImmediateAction || res.stoppedEarly || res.budgetTripped || res.status === 'input-required' || (res.verifyResult && !res.verifyResult.passed)) {
     return { ...res, nextStepReminder: EARLY_STOP_URGENT_REMINDER };
   }
-  if (res.status === 'running' && res.reason === 'timeout') {
+  if (res.status === 'running' || res.reason === 'timeout') {
     return { ...res, nextStepReminder: STILL_RUNNING_REMINDER };
   }
-  if (res.status === 'idle') {
-    return { ...res, nextStepReminder: TURN_DONE_REMINDER };
-  }
-  return res;
+  return { ...res, nextStepReminder: TURN_DONE_REMINDER };
 }
 
-async function executeTool(name, args = {}) {
+async function executeTool(name, args = {}, ctx = {}) {
+  const signal = ctx.signal || null;
+  const progressToken = ctx.progressToken;
+
   switch (name) {
     case 'dsh_status': {
-      const [health, tasksResp] = await Promise.all([
-        callBridge('GET', '/v1/health', undefined, 15000),
-        callBridge('GET', '/v1/tasks', undefined, 15000),
-      ]);
-      return {
-        ...health,
-        workflowPrompt: health.workflowPrompt || FALLBACK_WORKFLOW_PROMPT,
-        recentTasks: (tasksResp.tasks || []).slice(0, 10),
-      };
+      const health = await callBridge('GET', '/v1/health?includeTasks=1', undefined, 15000, signal);
+      return { ...health, recentTasks: health.tasks || [] };
     }
 
     case 'dsh_get_stats':
-      return await callBridge('GET', '/v1/stats', undefined, 15000);
+      return await callBridge('GET', '/v1/stats', undefined, 15000, signal);
 
-    case 'dsh_list_models': {
-      const data = await callBridge('GET', '/v1/models', undefined, 20000);
-      const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-      const limit = Math.min(Math.max(Number(args.limit) || 40, 1), 200);
-      const matched = [];
-      for (const g of (data.catalog?.groups || [])) {
-        for (const m of (g.models || [])) {
-          const hay = `${g.id} ${g.label} ${m.id} ${m.label}`.toLowerCase();
-          if (q && !hay.includes(q)) continue;
-          matched.push({
-            provider: g.id, providerLabel: g.label, model: m.id, modelLabel: m.label,
-            supportsImage: m.supportsImage, reasoningEfforts: m.reasoningEfforts,
-          });
-        }
-      }
-      return { effective: data.effective, dshDefault: data.dshDefault, config: data.config, totalMatched: matched.length, models: matched.slice(0, limit) };
-    }
+    case 'dsh_list_models':
+      return await callBridge('GET', '/v1/models', undefined, 20000, signal);
 
-    case 'dsh_list_workspaces': {
-      const data = await callBridge('GET', '/v1/workspaces', undefined, 15000);
-      const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
-      const list = (data.workspaces || []).filter((w) => !q || `${w.id} ${w.title} ${w.path}`.toLowerCase().includes(q));
-      return { total: list.length, defaultWorkspaceId: data.defaultWorkspaceId, permissionPresets: data.permissionPresets, workspaces: list };
-    }
+    case 'dsh_list_workspaces':
+      return await callBridge('GET', '/v1/workspaces', undefined, 15000, signal);
 
     case 'dsh_dispatch_task': {
       const wait = args.wait !== false;
       const timeoutSec = Math.min(Math.max(Number(args.timeoutSec) || 180, 5), 300);
       const payload = {
-        title: args.title, prompt: args.prompt, cwd: args.cwd, workspaceId: args.workspaceId,
-        sessionId: args.sessionId, images: args.images, role: args.role,
+        prompt: args.prompt, cwd: args.cwd, workspaceId: args.workspaceId, title: args.title,
+        role: args.role, images: args.images,
         verifyCommand: args.verifyCommand, maxVerifyRetries: args.maxVerifyRetries,
         permissionPreset: args.permissionPreset, provider: args.provider, model: args.model,
         reasoningEffort: args.reasoningEffort, wait, autoContinue: args.autoContinue,
         timeoutMs: timeoutSec * 1000,
       };
-      return attachNextStepReminder(await callBridge('POST', '/v1/dispatch', payload, (timeoutSec + 25) * 1000));
+      // Allow extra headroom for verify retries on top of wait timeout
+      const httpTimeout = (timeoutSec + 90) * 1000;
+      return attachNextStepReminder(await callBridge('POST', '/v1/dispatch', payload, httpTimeout, signal));
     }
 
     case 'dsh_dispatch_batch': {
       const wait = args.wait !== false;
+      const isolateWorktree = Boolean(args.isolateWorktree);
       const tasks = (args.tasks || []).map((t) => ({
         ...t,
         timeoutMs: Math.min(Math.max(Number(t.timeoutSec) || 180, 5), 300) * 1000,
       }));
-      return await callBridge('POST', '/v1/dispatch-batch', { tasks, wait }, 320000);
+      // Dynamically size HTTP timeout for serial / queued batches up to 30 minutes
+      const sumTimeoutMs = tasks.reduce((acc, t) => acc + t.timeoutMs, 0);
+      const httpTimeout = wait ? Math.min(Math.max(sumTimeoutMs + 60000, 180000), 1800000) : 60000;
+      return await callBridge('POST', '/v1/dispatch-batch', { tasks, wait, isolateWorktree }, httpTimeout, signal);
     }
 
     case 'dsh_wait_session': {
       const timeoutSec = Math.min(Math.max(Number(args.timeoutSec) || 180, 5), 300);
-      return attachNextStepReminder(await callBridge(
+      const stopSse = startSseProgressBridge(args.sessionId, progressToken);
+      try {
+        return attachNextStepReminder(await callBridge(
+          'POST',
+          `/v1/session/${encodeURIComponent(args.sessionId)}/wait`,
+          { afterSeq: args.afterSeq, verifyCommand: args.verifyCommand, timeoutMs: timeoutSec * 1000 },
+          (timeoutSec + 90) * 1000,
+          signal,
+        ));
+      } finally {
+        stopSse();
+      }
+    }
+
+    case 'dsh_respond_input': {
+      const wait = Boolean(args.wait);
+      const timeoutSec = Math.min(Math.max(Number(args.timeoutSec) || 120, 5), 300);
+      const res = await callBridge(
         'POST',
-        `/v1/session/${encodeURIComponent(args.sessionId)}/wait`,
-        { afterSeq: args.afterSeq, verifyCommand: args.verifyCommand, timeoutMs: timeoutSec * 1000 },
-        (timeoutSec + 25) * 1000,
-      ));
+        `/v1/session/${encodeURIComponent(args.sessionId)}/respond`,
+        {
+          decision: args.decision || '',
+          reply: args.reply || '',
+          requestId: args.requestId || '',
+          wait,
+          timeoutMs: timeoutSec * 1000,
+        },
+        wait ? (timeoutSec + 45) * 1000 : 20000,
+        signal,
+      );
+      return res.waitResult ? { ...res, waitResult: attachNextStepReminder(res.waitResult) } : res;
     }
 
     case 'dsh_verify_task':
@@ -399,39 +582,100 @@ async function executeTool(name, args = {}) {
         'POST',
         `/v1/session/${encodeURIComponent(args.sessionId)}/verify`,
         { verifyCommand: args.verifyCommand || '' },
-        180000,
+        610000,
+        signal,
       );
 
     case 'dsh_get_session': {
       const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
-      return await callBridge('GET', `/v1/session/${encodeURIComponent(args.sessionId)}/messages?limit=${limit}`, undefined, 20000);
+      return await callBridge('GET', `/v1/session/${encodeURIComponent(args.sessionId)}/messages?limit=${limit}`, undefined, 20000, signal);
     }
 
     case 'dsh_get_changes':
-      return await callBridge('GET', `/v1/session/${encodeURIComponent(args.sessionId)}/changes`, undefined, 20000);
+      return await callBridge('GET', `/v1/session/${encodeURIComponent(args.sessionId)}/changes`, undefined, 20000, signal);
+
+    case 'dsh_get_diff': {
+      const qs = new URLSearchParams();
+      if (Array.isArray(args.files) && args.files.length > 0) qs.set('files', args.files.join(','));
+      if (args.maxChars) qs.set('maxChars', String(args.maxChars));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callBridge('GET', `/v1/session/${encodeURIComponent(args.sessionId)}/diff${suffix}`, undefined, 25000, signal);
+    }
 
     case 'dsh_rollback_task':
-      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/rollback`, {}, 30000);
+      return await callBridge(
+        'POST',
+        `/v1/session/${encodeURIComponent(args.sessionId)}/rollback`,
+        { files: Array.isArray(args.files) ? args.files : [] },
+        30000,
+        signal,
+      );
 
     case 'dsh_switch_model':
       return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/switch-model`, {
         provider: args.provider, model: args.model, reasoningEffort: args.reasoningEffort || '',
-      }, 15000);
+      }, 15000, signal);
+
+    case 'dsh_model_health': {
+      if (args.action === 'reset') {
+        return await callBridge('POST', '/v1/model-health/reset', { modelKey: args.modelKey || '' }, 10000, signal);
+      }
+      return await callBridge('GET', '/v1/model-health', undefined, 10000, signal);
+    }
+
+    case 'dsh_manage_profiles': {
+      const action = args.action || 'list';
+      if (action === 'list') {
+        return await callBridge('GET', '/v1/profiles', undefined, 10000, signal);
+      }
+      return await callBridge('POST', '/v1/profiles', { action, id: args.id, profile: args.profile }, 15000, signal);
+    }
+
+    case 'dsh_cleanup_checkpoints': {
+      if (args.action === 'gc') {
+        return await callBridge('POST', '/v1/checkpoints/gc', {
+          maxCount: args.maxCount,
+          maxTotalMb: args.maxTotalMb,
+          forceAll: Boolean(args.forceAll),
+        }, 30000, signal);
+      }
+      return await callBridge('GET', '/v1/checkpoints', undefined, 15000, signal);
+    }
+
+    case 'dsh_cleanup_worktree': {
+      if (args.action === 'remove') {
+        return await callBridge('POST', '/v1/worktree/cleanup', {
+          id: args.id,
+          worktreeRoot: args.worktreeRoot,
+          deleteBranch: Boolean(args.deleteBranch),
+        }, 30000, signal);
+      }
+      return await callBridge('GET', '/v1/worktrees', undefined, 15000, signal);
+    }
 
     case 'dsh_followup_task': {
       const wait = args.wait !== false;
       const timeoutSec = Math.min(Math.max(Number(args.timeoutSec) || 180, 5), 300);
-      return attachNextStepReminder(await callBridge('POST', '/v1/followup', {
-        sessionId: args.sessionId, prompt: args.prompt, images: args.images,
-        verifyCommand: args.verifyCommand, role: args.role, wait, timeoutMs: timeoutSec * 1000,
-      }, (timeoutSec + 25) * 1000));
+      const stopSse = wait ? startSseProgressBridge(args.sessionId, progressToken) : () => {};
+      try {
+        return attachNextStepReminder(await callBridge('POST', '/v1/followup', {
+          sessionId: args.sessionId, prompt: args.prompt, images: args.images,
+          verifyCommand: args.verifyCommand, role: args.role, resetBudget: Boolean(args.resetBudget),
+          wait, timeoutMs: timeoutSec * 1000,
+        }, (timeoutSec + 90) * 1000, signal));
+      } finally {
+        stopSse();
+      }
     }
 
     case 'dsh_nudge_session':
-      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/nudge`, { prompt: args.prompt || '' }, 15000);
+      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/nudge`, { prompt: args.prompt || '' }, 15000, signal);
 
     case 'dsh_cancel_session':
-      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/cancel`, {}, 15000);
+      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/cancel`, {}, 15000, signal);
+
+    case 'dsh_delete_session':
+      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/delete`, {}, 15000, signal);
 
     default:
       throw new Error(`Unknown tool: ${name}`);
@@ -451,7 +695,17 @@ function writeMessage(msg) {
 async function handleRpc(req) {
   if (!req || typeof req !== 'object') return;
   const { id, method, params } = req;
-  if (id === undefined || id === null) return;
+
+  // Handle JSON-RPC notifications (no `id`)
+  if (id === undefined || id === null) {
+    if (method === 'notifications/cancelled' && params?.requestId !== undefined) {
+      const ac = inFlightControllers.get(String(params.requestId));
+      if (ac) {
+        try { ac.abort(); } catch { /* ignore */ }
+      }
+    }
+    return;
+  }
 
   try {
     if (method === 'initialize') {
@@ -481,14 +735,22 @@ async function handleRpc(req) {
       });
     }
     if (method === 'tools/call') {
+      const reqKey = String(id);
+      const ac = new AbortController();
+      inFlightControllers.set(reqKey, ac);
       try {
-        const result = await executeTool(params?.name, params?.arguments || {});
-        return writeMessage({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] } });
+        const result = await executeTool(params?.name, params?.arguments || {}, {
+          signal: ac.signal,
+          progressToken: params?._meta?.progressToken,
+        });
+        return writeMessage({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } });
       } catch (err) {
         return writeMessage({
           jsonrpc: '2.0', id,
           result: { isError: true, content: [{ type: 'text', text: `Error: ${err instanceof Error ? err.message : String(err)}` }] },
         });
+      } finally {
+        inFlightControllers.delete(reqKey);
       }
     }
     return writeMessage({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
@@ -501,7 +763,7 @@ let buffer = Buffer.alloc(0);
 function pumpBuffer() {
   while (buffer.length > 0) {
     let start = 0;
-    while (start < buffer.length && (buffer[start] === 0x0a || buffer[start] === 0x0d)) start++;
+    while (start < buffer.length && (buffer[start] === 0x0a || buffer[start] === 0x0d)) start += 1;
     if (start > 0) buffer = buffer.subarray(start);
     if (buffer.length === 0) return;
 
