@@ -1585,6 +1585,7 @@ export class DshAdapter {
         permissionPreset: appliedPreset || existingTask?.permissionPreset || '',
         verifyCommand,
         verifyTimeoutSec: effectiveVerifyTimeoutSec,
+        verifyBounces: 0,
         status: 'running',
         startedAt: createdNew && attempt === 0 ? nowIso : (existingTask?.startedAt || nowIso),
         lastActivityAt: nowIso,
@@ -1902,7 +1903,7 @@ export class DshAdapter {
     let stoppedEarly = false;
     let stopReason = 'settled';
     let verifyResult = null;
-    let verifyAttempt = 0;
+    let verifyAttempt = existing?.verifyBounces || 0;
     let budgetTripped = false;
     let budgetTripReason = '';
 
@@ -2051,7 +2052,7 @@ export class DshAdapter {
           const vRes = await runVerifyCommand(verifyCommand, curTask.cwd, verifyTimeoutSec);
           verifyAttempt += 1;
           verifyResult = { ...vRes, attempts: verifyAttempt };
-          this.store.upsertTask({ sessionId, verifyResult });
+          this.store.upsertTask({ sessionId, verifyResult, verifyBounces: verifyAttempt });
           this.emitSessionEvent(sessionId, {
             type: 'verify-end',
             passed: vRes.passed,

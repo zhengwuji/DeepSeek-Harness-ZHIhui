@@ -87,6 +87,13 @@ describe('verify-gate (Windows && compatibility & process-tree timeout)', () => 
       assert.equal(res2.passed, true, `mixedCmd failed: ${res2.outputPreview}`);
       assert.match(res2.outputPreview, /MIXED_OK/);
 
+      // Single-quoted powershell -Command with pipe `|` and `$vars` (must NOT break under cmd.exe!)
+      fs.writeFileSync(path.join(tmp, 'cfg.json'), JSON.stringify({ WBJRNwcAvH: false, InstantBlockPickup: false }), 'utf8');
+      const sqCmd = `powershell -NoProfile -Command '$j = Get-Content -LiteralPath "cfg.json" -Raw -Encoding UTF8 | ConvertFrom-Json; if ($j.WBJRNwcAvH -ne $false -or $j.InstantBlockPickup -ne $false) { exit 1 }; Write-Host ("OK WBJRNwcAvH=" + $j.WBJRNwcAvH + " InstantBlockPickup=" + $j.InstantBlockPickup)'`;
+      const res3 = await runVerifyCommand(sqCmd, tmp, 20);
+      assert.equal(res3.passed, true, `sqCmd failed: ${res3.outputPreview}`);
+      assert.match(res3.outputPreview, /OK WBJRNwcAvH=False InstantBlockPickup=False/);
+
       // GB18030/GBK Windows stderr bytes should decode cleanly to Chinese instead of replacement chars
       const decoded = decodeProcessOutput(Buffer.from([0xB2, 0xE2, 0xCA, 0xD4, 0xD6, 0xD0, 0xCE, 0xC4]));
       assert.equal(decoded, '测试中文');

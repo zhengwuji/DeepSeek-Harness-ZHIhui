@@ -29,6 +29,87 @@ function startsWithPowerShell(cmd) {
   return /^\s*(?:["']?[^"'\s]*[/\\])?(?:powershell|pwsh)(?:\.exe)?(?:\s|$)/i.test(cmd);
 }
 
+/**
+ * If `cmd` is a single explicit `powershell/pwsh ... -Command <body...>` invocation
+ * (with no trailing `&&` / `||` outside the command string), extract `<body...>`
+ * and strip matching outer `'...'` or `"..."` quotes so it can be executed safely
+ * via `-EncodedCommand` without `cmd.exe` splitting `|` inside single quotes
+ * or outer PowerShell expanding `$vars` inside double quotes.
+ */
+export function extractExplicitPowerShellBody(cmd) {
+  const m = String(cmd || '').match(/^\s*(?:["']?[^"'\s]*[/\\])?(?:powershell|pwsh)(?:\.exe)?\s+([\s\S]+)$/i);
+  if (!m) return null;
+  let rest = m[1].trim();
+
+  // Consume standard flags until -Command / -c
+  const flagRe = /^-(?:NoProfile|NoLogo|NonInteractive|Sta|Mta|NoExit)\b\s*/i;
+  const flagWithArgRe = /^-(?:ExecutionPolicy|WindowStyle|InputFormat|OutputFormat)\s+\S+\s*/i;
+  for (;;) {
+    if (flagRe.test(rest)) {
+      rest = rest.replace(flagRe, '').trimStart();
+    } else if (flagWithArgRe.test(rest)) {
+      rest = rest.replace(flagWithArgRe, '').trimStart();
+    } else {
+      break;
+    }
+  }
+
+  const cmdFlag = rest.match(/^-(?:Command|c)\s+([\s\S]+)$/i);
+  if (!cmdFlag) return null;
+  const arg = cmdFlag[1].trim();
+  if (!arg) return null;
+
+  const first = arg[0];
+  if (first === "'" || first === '"') {
+    // Find the matching closing quote (supporting PowerShell `''` or `\"` escapes)
+    let i = 1;
+    let body = '';
+    let closed = false;
+    while (i < arg.length) {
+      const ch = arg[i];
+      if (first === "'") {
+        if (ch === "'" && arg[i + 1] === "'") {
+          body += "'";
+          i += 2;
+          continue;
+        }
+        if (ch === "'") {
+          closed = true;
+          i += 1;
+          break;
+        }
+      } else {
+        if (ch === '\\' && arg[i + 1] === '"') {
+          body += '"';
+          i += 2;
+          continue;
+        }
+        if (ch === '"' && arg[i + 1] === '"') {
+          body += '"';
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          closed = true;
+          i += 1;
+          break;
+        }
+      }
+      body += ch;
+      i += 1;
+    }
+    // Only unwrap if there are no trailing chained commands (e.g. `&& npm test`) after the closing quote
+    if (closed && arg.slice(i).trim() === '') {
+      return body;
+    }
+    return null;
+  }
+
+  // Unquoted PowerShell body: only unwrap if there are no cmd.exe chaining operators
+  if (/&&|\|\|/.test(arg)) return null;
+  return arg;
+}
+
 function looksLikeBarePowerShell(cmd) {
   if (startsWithPowerShell(cmd)) return false;
   if (/&&|\|\|/.test(cmd)) return false;
@@ -127,13 +208,15 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120, options = {}) {
     let shellUsed;
 
     if (isWin) {
-      const useBarePs = options?.shell === 'powershell' || looksLikeBarePowerShell(cmd);
-      if (useBarePs) {
+      const unwrappedPs = extractExplicitPowerShellBody(cmd);
+      const usePsEncoded = options?.shell === 'powershell' || unwrappedPs !== null || looksLikeBarePowerShell(cmd);
+      if (usePsEncoded) {
+        const psBody = unwrappedPs !== null ? unwrappedPs : cmd;
         shellUsed = hasPwsh() ? 'pwsh.exe' : 'powershell.exe';
         const wrappedPs = [
           '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
           '$OutputEncoding = [System.Text.Encoding]::UTF8',
-          cmd,
+          psBody,
         ].join('\n');
         const encoded = Buffer.from(wrappedPs, 'utf16le').toString('base64');
         child = spawn(shellUsed, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
