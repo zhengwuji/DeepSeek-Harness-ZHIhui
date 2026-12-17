@@ -229,6 +229,16 @@ function createMockDshHost(defaultWorkspaceDir) {
           return;
         }
 
+        if (text.includes('EMPTY_WAIT_RECORDS')) {
+          seqCounter += 1;
+          s.cursor = seqCounter;
+          s.events.push({ seq: seqCounter, type: 'assistant/message', time: new Date().toISOString(), data: { message: { content: '实际已完成 [[TASK_DONE]]' } } });
+          s.running = false;
+          s.agent.status = 'idle';
+          s._omitWaitOutput = true;
+          return;
+        }
+
         // Standard fast completion
         seqCounter += 1;
         s.cursor = seqCounter;
@@ -251,9 +261,12 @@ function createMockDshHost(defaultWorkspaceDir) {
           if (Date.now() > deadline) throw new Error('wait-timeout');
           await new Promise((r) => setTimeout(r, 25));
         }
-        const recs = s.events
-          .filter((e) => e.seq > afterSeq && e.type === 'assistant/message')
-          .map((e) => ({ seq: e.seq, message: e.data.message }));
+        const recs = s._omitWaitOutput
+          ? []
+          : s.events
+            .filter((e) => e.seq > afterSeq && e.type === 'assistant/message')
+            .map((e) => ({ seq: e.seq, message: e.data.message }));
+        s._omitWaitOutput = false;
         return {
           reason: s.pendingInput ? 'input-required' : 'idle',
           state: { cursor: s.cursor, active: true, running: false, pendingInput: s.pendingInput, queue: [] },
@@ -554,6 +567,17 @@ describe('E2E: Bridge + Adapter + Panel Routes + real MCP stdio server', () => {
       assert.ok(fs.existsSync(path.join(store.checkpointsDir, delSid)));
       await mcp.callTool('dsh_delete_session', { sessionId: delSid });
       assert.equal(fs.existsSync(path.join(store.checkpointsDir, delSid)), false);
+
+      // 11. Regression test: when sessionController.wait omits output.records while observeSession has [[TASK_DONE]],
+      // waitForSession must recover text via observeSession and NEVER trigger false empty-reply nudges.
+      const noFalseNudge = await mcp.callTool('dsh_dispatch_task', {
+        prompt: 'EMPTY_WAIT_RECORDS 防止误催',
+        cwd: repoDir,
+        wait: true,
+      });
+      assert.equal(noFalseNudge.autoContinueCount, 0);
+      assert.equal(noFalseNudge.stoppedEarly, false);
+      assert.match(noFalseNudge.assistantText, /\[\[TASK_DONE\]\]/);
 
       // Panel routes smoke check (.state / .meta / .live / .logs / .delete-completed)
       const pState = await host.callPanel(PANEL_ROUTES.state);

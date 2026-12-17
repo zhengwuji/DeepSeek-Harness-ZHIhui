@@ -13,28 +13,33 @@ function extractToolAndUsage(event) {
   let inTok = 0;
   let outTok = 0;
   let textSnippet = '';
+  let fullText = '';
 
   const msg = event?.data?.message ?? event?.data;
   const content = msg?.content;
   if (Array.isArray(content)) {
+    const textParts = [];
     for (const block of content) {
       if (!block || typeof block !== 'object') continue;
       if (block.type === 'tool_use' || block.type === 'tool-call') {
         toolName = block.name || block.toolName || toolName;
         toolInc += 1;
-      } else if (block.type === 'text' && typeof block.text === 'string' && !textSnippet) {
-        textSnippet = block.text.trim().slice(0, 140);
+      } else if ((block.type === 'text' || block.type === 'output_text') && typeof block.text === 'string') {
+        textParts.push(block.text);
+        if (!textSnippet) textSnippet = block.text.trim().slice(0, 140);
       }
     }
+    fullText = textParts.join('\n').trim();
   } else if (typeof content === 'string') {
-    textSnippet = content.trim().slice(0, 140);
+    fullText = content.trim();
+    textSnippet = fullText.slice(0, 140);
   }
   const usage = msg?.usage ?? event?.data?.usage;
   if (usage && typeof usage === 'object') {
     inTok = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
     outTok = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
   }
-  return { toolName, toolInc, inTok, outTok, textSnippet };
+  return { toolName, toolInc, inTok, outTok, textSnippet, fullText };
 }
 
 export function apply(ctx) {
@@ -105,9 +110,15 @@ export function apply(ctx) {
         return;
       }
       if (event?.type === 'assistant/message') {
-        const { toolName, toolInc, inTok, outTok, textSnippet } = extractToolAndUsage(event);
+        const { toolName, toolInc, inTok, outTok, textSnippet, fullText } = extractToolAndUsage(event);
+        const sawDoneMarker = fullText.includes('[[TASK_DONE]]');
         const updated = store.touchTaskActivity(sid, {
           ...(toolName ? { lastToolName: toolName } : {}),
+          ...(sawDoneMarker ? {
+            doneMarkerSeen: true,
+            lastDoneMarkerSeq: Number.isFinite(event?.seq) ? event.seq : Date.now(),
+            lastAssistantText: fullText.slice(-1000),
+          } : {}),
           toolCallCount: (existing.toolCallCount || 0) + toolInc,
           inputTokens: (existing.inputTokens || 0) + inTok,
           outputTokens: (existing.outputTokens || 0) + outTok,

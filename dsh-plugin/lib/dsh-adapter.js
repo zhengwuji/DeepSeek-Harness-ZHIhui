@@ -141,7 +141,7 @@ function extractTextFromContent(content) {
   const parts = [];
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
-    if (block.type === 'text' && typeof block.text === 'string') {
+    if ((block.type === 'text' || block.type === 'output_text' || block.type === 'input_text') && typeof block.text === 'string') {
       parts.push(block.text);
     } else if (block.type === 'tool_use' || block.type === 'tool-call') {
       parts.push(`[ToolCall:${block.name || block.toolName || 'tool'}]`);
@@ -167,10 +167,11 @@ function summarizeAssistantRecords(records) {
   const items = [];
   for (const rec of records) {
     if (!rec || typeof rec !== 'object') continue;
-    const msg = rec.message ?? rec;
-    const text = extractTextFromContent(msg?.content ?? msg?.text ?? rec.text);
+    const msg = rec.data?.message ?? rec.message ?? rec;
+    const rawContent = msg?.content ?? msg?.parts ?? msg?.text ?? rec.text ?? rec.outputText;
+    const text = extractTextFromContent(rawContent);
     if (text) {
-      items.push({ seq: rec.seq ?? 0, text });
+      items.push({ seq: rec.seq ?? rec.data?.seq ?? 0, text });
     }
   }
   if (items.length >= 2 && Number.isFinite(items[0].seq) && Number.isFinite(items[items.length - 1].seq)) {
@@ -1086,12 +1087,17 @@ export class DshAdapter {
     const running = Boolean(state?.running);
     const isStalled = running && lastActivityAgoSec >= (this.store.config.stallThresholdSec || 180);
 
+    const rawPending = state?.pendingInput;
+    const normalizedPending = Array.isArray(rawPending)
+      ? (rawPending.length > 0 ? rawPending : null)
+      : (rawPending && typeof rawPending === 'object' && Object.keys(rawPending).length > 0 ? rawPending : null);
+
     return {
       sessionId,
       cursor: state?.cursor ?? -1,
       active: Boolean(state?.active),
       running,
-      pendingInput: state?.pendingInput ?? null,
+      pendingInput: normalizedPending,
       queueLength: Array.isArray(state?.queue) ? state.queue.length : 0,
       model: currentModel,
       liveProgress: {
@@ -1138,6 +1144,75 @@ export class DshAdapter {
       return recent.message;
     }
     return '';
+  }
+
+  /**
+   * Reliably collect assistant output produced after `afterSeq`, combining
+   * `sessionController.wait` records with `sessionQuery.observeSession` fallback
+   * so an empty/truncated `wait` payload never causes false `empty-reply` nudges.
+   */
+  async collectAssistantTextAfterSeq(sessionId, afterSeq, rawWaitRes) {
+    const records = rawWaitRes?.output?.records ?? rawWaitRes?.messages ?? rawWaitRes?.records ?? [];
+    let primaryText = summarizeAssistantRecords(records);
+
+    if (primaryText && !isOnlyToolErrorText(primaryText) && primaryText.includes(TASK_DONE_MARKER)) {
+      return { text: primaryText, count: Array.isArray(records) ? records.length : 1 };
+    }
+
+    const { sessionQuery } = this.getServices();
+    const readObserved = async () => {
+      if (!sessionQuery || typeof sessionQuery.observeSession !== 'function') return '';
+      const ac = new AbortController();
+      try {
+        const obs = await sessionQuery.observeSession(sessionId, {
+          signal: ac.signal,
+          projectionMode: 'none',
+        });
+        try {
+          const events = Array.isArray(obs?.events) ? obs.events : [];
+          const parts = [];
+          for (const ev of events) {
+            if (!ev || typeof ev !== 'object') continue;
+            if (Number.isFinite(ev.seq) && ev.seq <= afterSeq) continue;
+            if (ev.type === 'assistant/message') {
+              const msg = ev.data?.message ?? ev.data;
+              const txt = extractTextFromContent(msg?.content ?? msg?.parts ?? msg?.text);
+              if (txt) parts.push(txt);
+            }
+          }
+          return parts.join('\n\n').trim();
+        } finally {
+          if (typeof obs?.[Symbol.dispose] === 'function') obs[Symbol.dispose]();
+          else if (typeof obs?.dispose === 'function') obs.dispose();
+        }
+      } catch {
+        return '';
+      }
+    };
+
+    let observedText = await readObserved();
+    if (!observedText && !primaryText && (rawWaitRes?.reason || 'idle') === 'idle') {
+      await new Promise((r) => setTimeout(r, 150));
+      observedText = await readObserved();
+    }
+
+    const task = this.store.getTask(sessionId);
+    const liveDoneSeen = Boolean(task?.lastDoneMarkerSeq && task.lastDoneMarkerSeq > afterSeq);
+
+    let bestText = primaryText;
+    if (observedText) {
+      if (!bestText || isOnlyToolErrorText(bestText) || observedText.includes(TASK_DONE_MARKER) || observedText.length > bestText.length) {
+        bestText = observedText;
+      }
+    }
+    if (liveDoneSeen && (!bestText || !bestText.includes(TASK_DONE_MARKER))) {
+      bestText = bestText ? `${bestText}\n\n${TASK_DONE_MARKER}` : (task?.lastAssistantText || TASK_DONE_MARKER);
+    }
+
+    return {
+      text: bestText,
+      count: Array.isArray(records) && records.length > 0 ? records.length : (bestText ? 1 : 0),
+    };
   }
 
   async dispatchBatch(params) {
@@ -1521,6 +1596,8 @@ export class DshAdapter {
         fallbackHistory: mergedFallbacks,
         budgetTripped: false,
         budgetTripReason: '',
+        doneMarkerSeen: false,
+        lastDoneMarkerSeq: 0,
         lastError: '',
       });
 
@@ -1886,7 +1963,8 @@ export class DshAdapter {
         reason = res?.reason || 'idle';
         state = res?.state || (await this.readSessionState(sessionId).catch(() => null));
         records = res?.output?.records ?? res?.messages ?? res?.records ?? [];
-        assistantText = summarizeAssistantRecords(records);
+        const collected = await this.collectAssistantTextAfterSeq(sessionId, currentAfterSeq, res);
+        assistantText = collected.text;
         truncated = Boolean(res?.output?.truncated);
         status = reason === 'input-required'
           ? 'input-required'
@@ -2301,6 +2379,8 @@ export class DshAdapter {
         autoContinueCount: nextCount,
         lastAutoContinueAt: new Date().toISOString(),
         stoppedEarly: false,
+        doneMarkerSeen: false,
+        lastDoneMarkerSeq: 0,
         lastAfterSeq: stateBefore.cursor,
         turns: (existing.turns || 0) + 1,
       });
@@ -2320,22 +2400,35 @@ export class DshAdapter {
     try {
       const st = await this.readSessionState(sessionId);
       if (st.running) return false;
+      const turnStartSeq = task.lastAfterSeq ?? -1;
+
+      if (task.lastDoneMarkerSeq && task.lastDoneMarkerSeq > turnStartSeq) {
+        this.store.upsertTask({ sessionId, doneMarkerSeen: true, stoppedEarly: false });
+        return false;
+      }
 
       // Skip background auto-continue if the turn failed with a recoverable upstream error (429/5xx)
-      const turnErr = await this.inspectTurnErrorAfterSeq(sessionId, task.lastAfterSeq ?? -1);
+      const turnErr = await this.inspectTurnErrorAfterSeq(sessionId, turnStartSeq);
       if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
         this.circuitBreaker.recordFailure(toModelKey(task.model), turnErr, this.store.config.modelCooldownSec ?? 240);
         this.logger?.info?.(`[dsh-commander] skipping background auto-continue on ${sessionId} due to recoverable error: ${turnErr.slice(0, 100)}`);
         return false;
       }
 
-      const hist = await this.getSessionMessages(sessionId, 6);
-      const msgs = hist.messages || [];
-      const newest = msgs[msgs.length - 1];
+      const hist = await this.getSessionMessages(sessionId, 12);
+      const allMsgs = hist.messages || [];
+      const turnMsgs = allMsgs.filter((m) => !Number.isFinite(m.seq) || m.seq > turnStartSeq);
+      const newest = turnMsgs[turnMsgs.length - 1];
       if (newest && newest.role === 'error') {
         return false;
       }
-      const lastMsg = [...msgs].reverse().find((m) => m.role === 'assistant');
+      const assistantMsgs = turnMsgs.filter((m) => m.role === 'assistant');
+      const hasDoneMarkerInTurn = assistantMsgs.some((m) => String(m.text || '').includes(TASK_DONE_MARKER));
+      if (hasDoneMarkerInTurn) {
+        this.store.upsertTask({ sessionId, doneMarkerSeen: true, stoppedEarly: false });
+        return false;
+      }
+      const lastMsg = assistantMsgs[assistantMsgs.length - 1];
       const check = detectPrematureStop(lastMsg?.text || '', st.pendingInput);
       if (check.doneMarker) {
         this.store.upsertTask({ sessionId, doneMarkerSeen: true, stoppedEarly: false });
