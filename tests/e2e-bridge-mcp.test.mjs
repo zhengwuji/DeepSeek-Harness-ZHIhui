@@ -555,7 +555,7 @@ describe('E2E: Bridge + Adapter + Panel Routes + real MCP stdio server', () => {
       await mcp.callTool('dsh_delete_session', { sessionId: delSid });
       assert.equal(fs.existsSync(path.join(store.checkpointsDir, delSid)), false);
 
-      // Panel routes smoke check (.state / .meta / .live / .logs)
+      // Panel routes smoke check (.state / .meta / .live / .logs / .delete-completed)
       const pState = await host.callPanel(PANEL_ROUTES.state);
       assert.equal(pState.status, 200);
       assert.equal(pState.data.version, '2.4.0');
@@ -565,6 +565,24 @@ describe('E2E: Bridge + Adapter + Panel Routes + real MCP stdio server', () => {
       const pMeta = await host.callPanel(PANEL_ROUTES.meta);
       assert.equal(pMeta.status, 200);
       assert.ok(pMeta.data.catalog.groups.length >= 2);
+
+      // Batch delete completed remote sessions (must protect active `running` sessions!)
+      const activeKeep = await mcp.callTool('dsh_dispatch_task', {
+        prompt: 'HANG_FOREVER 保留运行中不被批量删',
+        cwd: repoDir,
+        wait: false,
+      });
+      const delBatchRes = await host.callPanel(PANEL_ROUTES.deleteCompleted, {});
+      assert.equal(delBatchRes.status, 200);
+      assert.ok(delBatchRes.data.deletedCount >= 1);
+      assert.equal(delBatchRes.data.skippedActiveCount, 1);
+      assert.ok(host.sessions.has(activeKeep.sessionId), 'active running session must be preserved');
+      await mcp.callTool('dsh_cancel_session', { sessionId: activeKeep.sessionId });
+
+      // Now clean up via MCP deleteCompleted=true
+      const mcpBatchDel = await mcp.callTool('dsh_delete_session', { deleteCompleted: true });
+      assert.equal(mcpBatchDel.deletedCount, 1);
+      assert.equal(host.sessions.has(activeKeep.sessionId), false);
     } finally {
       mcp.close();
       adapter.dispose();

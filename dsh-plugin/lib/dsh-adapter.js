@@ -2396,6 +2396,62 @@ export class DshAdapter {
     return { sessionId, deleted: true };
   }
 
+  /**
+   * Batch-delete completed / inactive remote sessions from both DSH Desktop sidebar
+   * and Commander task/checkpoint storage. Active (`running` / `input-required` / `queued`)
+   * sessions are strictly skipped to prevent accidental interruption.
+   */
+  async deleteCompletedSessions({ sessionIds = [] } = {}) {
+    const { sessionController } = this.getServices();
+    if (!sessionController || typeof sessionController.delete !== 'function') {
+      throw Object.assign(new Error('DSH sessionController.delete is unavailable'), { statusCode: 503 });
+    }
+    const ACTIVE = new Set(['running', 'input-required', 'queued']);
+    const liveTasks = await this.listTasksWithLiveStatus();
+    const filterSet = Array.isArray(sessionIds) && sessionIds.length > 0
+      ? new Set(sessionIds.map((s) => String(s || '').trim()).filter(Boolean))
+      : null;
+
+    const candidates = liveTasks.filter((t) => !filterSet || filterSet.has(t.sessionId));
+    const toDelete = candidates.filter((t) => !ACTIVE.has(t.status));
+    const skippedActiveCount = candidates.length - toDelete.length;
+
+    const deletedIds = [];
+    const failed = [];
+
+    for (const task of toDelete) {
+      const sid = task.sessionId;
+      this.cancelledSessions.add(sid);
+      try {
+        await sessionController.delete({ sessionId: sid });
+        this.store.deleteTask(sid);
+        deleteCheckpoint(sid, this.store.checkpointsDir);
+        this.cleanupSessionMemory(sid);
+        deletedIds.push(sid);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        // If session is already absent from DSH Desktop, still clean up local commander records & checkpoint
+        if (/not found|does not exist|missing|404/i.test(msg)) {
+          this.store.deleteTask(sid);
+          deleteCheckpoint(sid, this.store.checkpointsDir);
+          this.cleanupSessionMemory(sid);
+          deletedIds.push(sid);
+        } else {
+          failed.push({ sessionId: sid, error: msg });
+        }
+      }
+    }
+
+    return {
+      totalCandidates: toDelete.length,
+      deletedCount: deletedIds.length,
+      skippedActiveCount,
+      failedCount: failed.length,
+      deletedIds,
+      failed,
+    };
+  }
+
   async listTasksWithLiveStatus() {
     const { agents } = this.getServices();
     const now = Date.now();

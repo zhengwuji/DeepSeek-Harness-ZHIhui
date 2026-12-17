@@ -331,4 +331,18 @@ describe('deriveTaskTitle, detectPrematureStop, store profiles & cost, client-in
     assert.ok(pkg.exports?.['./client']);
     assert.ok(pkg.exports?.['./cordis.patch.yml']);
   });
+
+  it('migrates legacy built-in commanderWorkflowPrompt to include mandatory real-launch self-verification', () => {
+    const stateDir = mkTempDir('prompt-mig');
+    try {
+      fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({
+        commanderWorkflowPrompt: '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】\n1. 尊重用户预选模型：旧版模板',
+      }), 'utf8');
+      const store = new CommanderStore(stateDir);
+      assert.match(store.config.commanderWorkflowPrompt, /亲自打开目标软件\/游戏真机实测/);
+      assert.equal(store.config.promptTemplateVersion, 2);
+    } finally {
+      fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

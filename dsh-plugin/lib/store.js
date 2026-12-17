@@ -11,15 +11,16 @@ export const MAX_FALLBACK_MODELS = 3;
 export const MAX_FAVORITE_MODELS = 8;
 export const MAX_WORKSPACE_PROFILES = 50;
 
+export const PROMPT_TEMPLATE_VERSION = 2;
+
 export const DEFAULT_COMMANDER_WORKFLOW_PROMPT = [
   '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】',
   '1. 尊重用户预选模型：派单前先调用 dsh_status 确认 DSH 在线及用户手动选好的接单模型与角色模型；调用 dsh_dispatch_task 时不要随意覆盖 provider/model（可按需传 role: coding/vision/reasoning）。',
-  '2. 清晰派单并防打扰用户桌面：整理明确的目标、项目目录、技术约束与验收标准（如有参考截图用 images 透传，如有构建/单测命令用 verifyCommand 走自动验收门禁），派发给 DSH 执行并明确要求无头/命令行/后台接口自测，严禁抢占用户鼠标、键盘或正常使用中的窗口焦点。',
+  '2. 清晰派单并防打扰用户桌面：整理明确的目标、项目目录、技术约束与验收标准（如有参考截图用 images 透传，如有构建/单测命令用 verifyCommand 走自动验收门禁），派发给 DSH 执行并要求其编码与构建阶段严禁抢占用户鼠标、键盘或正常使用中的窗口焦点。',
   '3. 全程盯紧防中途偷停与卡审批：开启自动续推监工（autoContinue）；若 DSH 单轮超时仍在跑就立刻继续 dsh_wait_session；若遇 input-required 等待审批/提问可用 dsh_respond_input 远程批复；若提前停步或反问“是否继续”，立即发 dsh_followup_task 或 dsh_nudge_session 催完。',
-  '4. 独立审核与无打扰实测：DSH 全部做完后，结合 verifyResult、dsh_get_changes / dsh_get_diff 改动补丁与 dsh_get_session 记录亲自审查产出代码并运行真实无打扰实测，严禁未经检查直接转交半成品。',
-  '5. 不对就打回返工：发现 Bug、报错、遗漏或未达预期时，列出具体问题清单与复现证据，通过 dsh_followup_task 打回让 DSH 继续修改并复审（建议最多 2–3 轮；若局部改乱可用 dsh_rollback_task 支持单文件或全量回滚到检查点）。',
-  '6. 实在没办法再亲自兜底：只有当 DSH 多轮修改仍无法解决关键难题、触发预算熔断或陷入死循环时，才由指挥端 AI 亲自出手修复完善并重测。',
-  '7. 全部测通后再交付：确保最终产品完整可用、无报错且符合需求后，再向用户交付成品并简明汇报实测结果。',
+  '4. 代码审核与打回返工：DSH 完工后，先结合 verifyResult、dsh_get_changes / dsh_get_diff 补丁与 dsh_get_session 记录亲自逐项审查改动；发现遗漏、缺陷或报错，立即列出问题清单通过 dsh_followup_task 打回让 DSH 修复（建议 2–3 轮；改乱可用 dsh_rollback_task 单文件或全量回滚）；多轮修不好或预算熔断时由总指挥 AI 亲自接手改好。',
+  '5. 【强制：总指挥 AI 亲自打开目标软件/游戏真机实测并自愈修复】全部代码完成并编译通过后，严禁只做静态检查/编译就甩手让用户自己去测！总指挥 AI 必须亲自启动真实的目标软件、游戏客户端、Web 页面或服务端进行实机运行验证（Web 用浏览器实测页面与控制台；服务端真实发请求验证；桌面软件/游戏直接启动可执行程序，检查进程启动状态、运行时日志/控制台/Mod 或插件加载日志及核心功能是否真正生效无报错）。一旦在实测中发现崩溃、报错日志、功能失效或异常，必须立即定位并修复（总指挥直接修或派 DSH 返工），修复后重新启动软件/游戏复测，直至真实运行零报错。',
+  '6. 自己测通再交由用户：只有当总指挥 AI 自己已经真正启动目标软件/游戏实测通过、确认无报错且功能完整可用后，才允许向用户交付（并在回复中写明你亲手启动了什么软件/游戏、检查了哪些日志或界面、实测结果如何），再请用户做最终体验确认。',
 ].join('\n');
 
 export const DEFAULT_WORKER_DELIVERY_PROMPT = [
@@ -193,6 +194,7 @@ export function defaultConfig() {
     port: DEFAULT_PORT,
     commanderWorkflowPrompt: DEFAULT_COMMANDER_WORKFLOW_PROMPT,
     workerDeliveryPrompt: DEFAULT_WORKER_DELIVERY_PROMPT,
+    promptTemplateVersion: PROMPT_TEMPLATE_VERSION,
     autoAttachWorkerPrompt: true,
     updatedAt: new Date().toISOString(),
   };
@@ -284,6 +286,21 @@ export class CommanderStore {
     const profiles = Array.isArray(saved.workspaceProfiles)
       ? saved.workspaceProfiles.map((p, i) => sanitizeWorkspaceProfile(p, i)).filter(Boolean).slice(0, MAX_WORKSPACE_PROFILES)
       : [];
+    const isLegacyBuiltinWorkflowPrompt = (txt) => (
+      typeof txt === 'string'
+      && txt.includes('【DSH 指挥中心协同工作流')
+      && txt.includes('1. 尊重用户预选模型')
+      && !txt.includes('亲自打开目标软件/游戏真机实测')
+    );
+    const savedPromptVersion = Number(saved.promptTemplateVersion) || 1;
+    const resolvedWorkflowPrompt = (
+      typeof saved.commanderWorkflowPrompt === 'string'
+      && saved.commanderWorkflowPrompt.trim()
+      && !(savedPromptVersion < PROMPT_TEMPLATE_VERSION && isLegacyBuiltinWorkflowPrompt(saved.commanderWorkflowPrompt))
+    )
+      ? saved.commanderWorkflowPrompt
+      : DEFAULT_COMMANDER_WORKFLOW_PROMPT;
+
     return {
       ...base,
       ...saved,
@@ -327,14 +344,12 @@ export class CommanderStore {
       notifySound: typeof saved.notifySound === 'boolean' ? saved.notifySound : false,
       stallThresholdSec: clampInt(saved.stallThresholdSec, 30, 3600, 180),
       port: Number.isInteger(saved.port) && saved.port >= 0 && saved.port <= 65535 ? saved.port : DEFAULT_PORT,
-      commanderWorkflowPrompt:
-        typeof saved.commanderWorkflowPrompt === 'string' && saved.commanderWorkflowPrompt.trim()
-          ? saved.commanderWorkflowPrompt
-          : DEFAULT_COMMANDER_WORKFLOW_PROMPT,
+      commanderWorkflowPrompt: resolvedWorkflowPrompt,
       workerDeliveryPrompt:
         typeof saved.workerDeliveryPrompt === 'string'
           ? saved.workerDeliveryPrompt
           : DEFAULT_WORKER_DELIVERY_PROMPT,
+      promptTemplateVersion: Math.max(savedPromptVersion, PROMPT_TEMPLATE_VERSION),
       autoAttachWorkerPrompt: typeof saved.autoAttachWorkerPrompt === 'boolean' ? saved.autoAttachWorkerPrompt : true,
     };
   }

@@ -350,6 +350,14 @@ export class CommanderBridgeServer {
         return sendJson(res, 200, { ok: true, tasks });
       }
 
+      if (method === 'POST' && pathname === '/v1/sessions/delete-completed') {
+        const body = await readJsonBody(req);
+        const result = await this.adapter.deleteCompletedSessions({
+          sessionIds: Array.isArray(body?.sessionIds) ? body.sessionIds : [],
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
       if (method === 'POST' && pathname === '/v1/dispatch') {
         const body = await readJsonBody(req);
         const result = await this.adapter.dispatchTask(body, reqAbort.signal);

@@ -27,6 +27,7 @@ window.__ModuleLoader__.load({
       dispatch: '/api/dsh-commander.dispatch',
       cancel: '/api/dsh-commander.cancel',
       deleteSession: '/api/dsh-commander.delete',
+      deleteCompleted: '/api/dsh-commander.delete-completed',
       clear: '/api/dsh-commander.clear',
       changes: '/api/dsh-commander.changes',
       diff: '/api/dsh-commander.diff',
@@ -662,6 +663,24 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const handleDeleteCompletedSessions = async () => {
+        const inactive = (state?.tasks || []).filter((t) => !['running', 'input-required', 'queued'].includes(t.status));
+        if (inactive.length === 0) {
+          showToast('当前没有可删除的已完工会话');
+          return;
+        }
+        if (!window.confirm(`确认一键彻底删除全部 ${inactive.length} 个已完工/非活跃远程会话？\n\n这会同步移除它们在 DSH 左侧栏中的会话记录及本地检查点快照（运行中与待审批会话会自动保留）。`)) {
+          return;
+        }
+        try {
+          const res = await apiRequest(ROUTES.deleteCompleted, { method: 'POST', body: JSON.stringify({}) });
+          showToast(`已彻底删除 ${res.deletedCount} 个已完工会话${res.skippedActiveCount ? `（保留 ${res.skippedActiveCount} 个活跃会话）` : ''}`);
+          void loadLiveState();
+        } catch (err) {
+          showToast(`批量删除失败：${err.message}`, true);
+        }
+      };
+
       const handleNudge = async (sessionId) => {
         try {
           const res = await apiRequest(ROUTES.nudge, { method: 'POST', body: JSON.stringify({ sessionId }) });
@@ -765,6 +784,7 @@ window.__ModuleLoader__.load({
       const tasks = state.tasks || [];
       const pendingApprovals = tasks.filter((t) => t.status === 'input-required');
       const runningCount = tasks.filter((t) => t.status === 'running').length;
+      const completedDeletableCount = tasks.filter((t) => !['running', 'input-required', 'queued'].includes(t.status)).length;
       const statsToday = state.stats?.today || {};
       const stats7 = state.stats?.last7Days || {};
       const health = state.modelHealth || { coolingCount: 0, items: [] };
@@ -1090,13 +1110,20 @@ window.__ModuleLoader__.load({
                 }, f.label)),
                 h('button', {
                   className: 'dc-btn dc-btn-sm',
-                  disabled: tasks.length === 0,
+                  disabled: completedDeletableCount === 0,
+                  title: '仅从指挥中心列表移除已完成记录（保留 DSH 左侧栏会话）',
                   onClick: async () => {
                     await apiRequest(ROUTES.clear, { method: 'POST' });
-                    showToast('已清理已完成任务及关联检查点');
+                    showToast('已清理指挥中心已完成列表记录');
                     void loadLiveState();
                   },
-                }, '清理已完成'),
+                }, '仅清列表'),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm dc-btn-danger',
+                  disabled: completedDeletableCount === 0,
+                  title: '彻底删除全部已完工的 DSH 远程会话与本地检查点快照（自动跳过运行中/待审批）',
+                  onClick: () => void handleDeleteCompletedSessions(),
+                }, `一键批量删除已完工远程会话 (${completedDeletableCount})`),
               ),
             ),
 

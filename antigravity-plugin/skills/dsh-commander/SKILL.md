@@ -15,5 +15,5 @@ description: 指挥本机 DSH Desktop 使用用户预选模型完成产品开发
 1. 调用 `dsh_status` 检查桥接在线、用户手选模型、健康度断路器与近期任务。
 2. 调用 `dsh_dispatch_task`（或 `dsh_dispatch_batch`）派单；不覆盖 `provider`/`model`，按需传 `role`、`images`、`verifyCommand`、`isolateWorktree`。
 3. 若返回 `status: "running"` 或超时，继续调用 `dsh_wait_session` 盯紧；若返回 `input-required`，检查待审批内容后用 `dsh_respond_input` 批复；若提前停步，立即 `dsh_nudge_session` 或 `dsh_followup_task` 催完。
-4. 完工后结合 `verifyResult` 与 `dsh_get_diff` 审核代码，再亲自运行无打扰实测（禁止抢鼠键/窗口）。
-5. 发现问题打回 `dsh_followup_task`（必要时 `dsh_rollback_task` 单文件/全量回滚）；多轮修不好时由指挥 AI 亲自兜底修复并复测后交付。
+4. 完工后结合 `verifyResult` 与 `dsh_get_diff` 审核代码，发现问题打回 `dsh_followup_task`（必要时 `dsh_rollback_task` 单文件/全量回滚），多轮修不好时由指挥 AI 亲自兜底修复。
+5. **强制真机启动实测（禁止只测编译就把测试甩给用户）**：全部开发与编译完成后，总指挥 AI 必须**亲自启动真实的目标软件、游戏、Web 应用或服务**进行实机运行测试（核查运行日志、控制台、加载状态与核心功能），发现任何问题就当场修复并**重启软件/游戏复测**直至零报错，自己测通后再交付用户确认。

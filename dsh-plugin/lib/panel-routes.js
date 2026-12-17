@@ -14,6 +14,7 @@ export const PANEL_ROUTES = Object.freeze({
   config: '/api/dsh-commander.config',
   cancel: '/api/dsh-commander.cancel',
   deleteSession: '/api/dsh-commander.delete',
+  deleteCompleted: '/api/dsh-commander.delete-completed',
   clear: '/api/dsh-commander.clear',
   changes: '/api/dsh-commander.changes',
   diff: '/api/dsh-commander.diff',
@@ -217,6 +218,23 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
         const body = await readBody(request);
         if (!body.sessionId) return jsonResponse(400, { ok: false, error: 'sessionId is required' });
         const res = await adapter.deleteSession(body.sessionId);
+        return jsonResponse(200, { ok: true, ...res });
+      } catch (err) {
+        return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.deleteCompleted,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = await readBody(request);
+        const res = await adapter.deleteCompletedSessions({
+          sessionIds: Array.isArray(body?.sessionIds) ? body.sessionIds : [],
+        });
         return jsonResponse(200, { ok: true, ...res });
       } catch (err) {
         return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
