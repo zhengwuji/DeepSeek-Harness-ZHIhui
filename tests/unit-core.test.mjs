@@ -339,8 +339,9 @@ describe('deriveTaskTitle, detectPrematureStop, store profiles & cost, client-in
         commanderWorkflowPrompt: '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】\n1. 尊重用户预选模型：旧版模板',
       }), 'utf8');
       const store = new CommanderStore(stateDir);
-      assert.match(store.config.commanderWorkflowPrompt, /亲自打开目标软件\/游戏真机实测/);
-      assert.equal(store.config.promptTemplateVersion, 2);
+      assert.match(store.config.commanderWorkflowPrompt, /严禁以“不弹窗\/不抢焦点”为由跳过启动/);
+      assert.match(store.config.workerDeliveryPrompt, /不得把本可自动验证的启动测试推给用户/);
+      assert.equal(store.config.promptTemplateVersion, 3);
     } finally {
       fs.rmSync(stateDir, { recursive: true, force: true });
     }

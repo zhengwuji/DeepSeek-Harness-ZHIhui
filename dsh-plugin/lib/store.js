@@ -11,27 +11,27 @@ export const MAX_FALLBACK_MODELS = 3;
 export const MAX_FAVORITE_MODELS = 8;
 export const MAX_WORKSPACE_PROFILES = 50;
 
-export const PROMPT_TEMPLATE_VERSION = 2;
+export const PROMPT_TEMPLATE_VERSION = 3;
 
 export const DEFAULT_COMMANDER_WORKFLOW_PROMPT = [
   '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】',
   '1. 尊重用户预选模型：派单前先调用 dsh_status 确认 DSH 在线及用户手动选好的接单模型与角色模型；调用 dsh_dispatch_task 时不要随意覆盖 provider/model（可按需传 role: coding/vision/reasoning）。',
-  '2. 清晰派单并防打扰用户桌面：整理明确的目标、项目目录、技术约束与验收标准（如有参考截图用 images 透传，如有构建/单测命令用 verifyCommand 走自动验收门禁），派发给 DSH 执行并要求其编码与构建阶段严禁抢占用户鼠标、键盘或正常使用中的窗口焦点。',
+  '2. 清晰派单并防编码期乱抢焦点：整理明确的目标、项目目录、技术约束与验收标准（如有参考截图用 images 透传，如有构建/单测命令用 verifyCommand 走自动验收门禁），派发给 DSH 执行；编码与编译阶段禁止用鼠键注入 API 干扰用户正常操作。',
   '3. 全程盯紧防中途偷停与卡审批：开启自动续推监工（autoContinue）；若 DSH 单轮超时仍在跑就立刻继续 dsh_wait_session；若遇 input-required 等待审批/提问可用 dsh_respond_input 远程批复；若提前停步或反问“是否继续”，立即发 dsh_followup_task 或 dsh_nudge_session 催完。',
   '4. 代码审核与打回返工：DSH 完工后，先结合 verifyResult、dsh_get_changes / dsh_get_diff 补丁与 dsh_get_session 记录亲自逐项审查改动；发现遗漏、缺陷或报错，立即列出问题清单通过 dsh_followup_task 打回让 DSH 修复（建议 2–3 轮；改乱可用 dsh_rollback_task 单文件或全量回滚）；多轮修不好或预算熔断时由总指挥 AI 亲自接手改好。',
-  '5. 【强制：总指挥 AI 亲自打开目标软件/游戏真机实测并自愈修复】全部代码完成并编译通过后，严禁只做静态检查/编译就甩手让用户自己去测！总指挥 AI 必须亲自启动真实的目标软件、游戏客户端、Web 页面或服务端进行实机运行验证（Web 用浏览器实测页面与控制台；服务端真实发请求验证；桌面软件/游戏直接启动可执行程序，检查进程启动状态、运行时日志/控制台/Mod 或插件加载日志及核心功能是否真正生效无报错）。一旦在实测中发现崩溃、报错日志、功能失效或异常，必须立即定位并修复（总指挥直接修或派 DSH 返工），修复后重新启动软件/游戏复测，直至真实运行零报错。',
+  '5. 【强制：总指挥 AI 亲自打开目标软件/游戏真机实测并自愈修复】全部代码完成并编译通过后，严禁只做静态检查/编译，也严禁以“不弹窗/不抢焦点”为由跳过启动就把测试甩给用户！总指挥 AI 必须亲自启动真实的目标软件、游戏客户端、Web 页面或服务端进行实机运行测试（Web 用浏览器实测页面与控制台；服务端真实发请求验证；桌面软件/游戏优先以最小化/后台参数拉起，若软件或游戏无后台模式则直接正常启动客户端，检查进程存活、运行时日志/控制台/Mod 或插件加载日志及核心功能是否真正生效无报错，测完关闭临时测试进程）。一旦发现崩溃、报错日志、加载失败或逻辑问题，必须立即定位并修复（总指挥直接修或派 DSH 返工），修复后重新启动软件/游戏复测，直至真实运行零报错。',
   '6. 自己测通再交由用户：只有当总指挥 AI 自己已经真正启动目标软件/游戏实测通过、确认无报错且功能完整可用后，才允许向用户交付（并在回复中写明你亲手启动了什么软件/游戏、检查了哪些日志或界面、实测结果如何），再请用户做最终体验确认。',
 ].join('\n');
 
 export const DEFAULT_WORKER_DELIVERY_PROMPT = [
-  '【DSH 接单通用交付、防偷停与无打扰实测要求】',
+  '【DSH 接单通用交付、防偷停与实测边界要求】',
   '- 请一次性完整落地全部需求，不要留 TODO、占位符或半成品。',
-  '- 【严禁中途停下等待确认】：不要只做完第一步就停下来问“是否需要我继续 / 请确认下一步”，请直接连续把所有开发、修复和自测全部做完；只有全部完成并实测通过后，才在最终回复末尾附上标记 [[TASK_DONE]]。',
-  '- 【严禁抢占用户鼠标、键盘与正常使用的窗口】：禁止调用任何全局鼠键注入或窗口抢焦点 API（如 pyautogui、mouse_event、SendInput、SendKeys、SetForegroundWindow、AppActivate 等）；禁止弹出前景测试窗口抢焦点，也不要切换、最小化、关闭或接管用户正在正常使用的浏览器/桌面窗口。',
-  '- 【正确的无打扰实测方式】：',
-  '  1) Web/前端项目：必须使用隔离的无头浏览器（Playwright/Puppeteer 的 headless: true 模式）或本地 HTTP 请求 + DOM/控制台断言完成自测，绝不弹前景浏览器抢窗口和鼠标。',
+  '- 【严禁中途停下等待确认】：不要只做完第一步就停下来问“是否需要我继续 / 请确认下一步”，请直接连续把所有开发、修复和自测全部做完；只有全部完成并自测通过后，才在最终回复末尾附上标记 [[TASK_DONE]]。',
+  '- 【禁止全局鼠键注入】：编码与自测阶段禁止调用全局鼠键劫持 API（如 pyautogui、mouse_event、SendInput、SendKeys、SetForegroundWindow、AppActivate 等），也不要关闭或接管用户正在正常使用的浏览器/工作窗口。',
+  '- 【按项目类型的自测方式（不得把本可自动验证的启动测试推给用户）】：',
+  '  1) Web/前端项目：使用无头浏览器（Playwright/Puppeteer headless: true）或本地 HTTP 请求 + DOM/控制台断言完成自测。',
   '  2) 后端/API/CLI/脚本：直接用命令行、单测、HTTP 请求（curl/fetch）验证输入输出、状态码与落盘结果。',
-  '  3) 桌面端/GUI 程序：优先完成编译构建、单元测试、不抢焦点的后台启动与端口/IPC/日志健康检查；若确需前台人工交互验证，请在回复中说明具体验证点，严禁擅自弹窗抢窗口或接管用户鼠标。',
+  '  3) 桌面端/GUI/游戏与 Mod：完成编译构建与单元/语法校验后，如支持后台/最小化/无头启动，优先静默启动检查进程与运行日志；若需要完整客户端窗口启动，由总指挥 AI 在汇总验收阶段亲自拉起实测。',
   '- 最终回复请简明列出：修改/新增的文件路径、实际执行的验证命令与实测结果，并在末尾写上 [[TASK_DONE]]。',
 ].join('\n');
 
@@ -290,7 +290,13 @@ export class CommanderStore {
       typeof txt === 'string'
       && txt.includes('【DSH 指挥中心协同工作流')
       && txt.includes('1. 尊重用户预选模型')
-      && !txt.includes('亲自打开目标软件/游戏真机实测')
+      && !txt.includes('严禁以“不弹窗/不抢焦点”为由跳过启动')
+    );
+    const isLegacyWorkerPrompt = (txt) => (
+      typeof txt === 'string'
+      && (txt.includes('【DSH 接单通用交付') || txt.includes('【DSH 接单'))
+      && txt.includes('[[TASK_DONE]]')
+      && !txt.includes('不得把本可自动验证的启动测试推给用户')
     );
     const savedPromptVersion = Number(saved.promptTemplateVersion) || 1;
     const resolvedWorkflowPrompt = (
@@ -300,6 +306,12 @@ export class CommanderStore {
     )
       ? saved.commanderWorkflowPrompt
       : DEFAULT_COMMANDER_WORKFLOW_PROMPT;
+    const resolvedWorkerPrompt = (
+      typeof saved.workerDeliveryPrompt === 'string'
+      && !(savedPromptVersion < PROMPT_TEMPLATE_VERSION && isLegacyWorkerPrompt(saved.workerDeliveryPrompt))
+    )
+      ? saved.workerDeliveryPrompt
+      : DEFAULT_WORKER_DELIVERY_PROMPT;
 
     return {
       ...base,
@@ -345,10 +357,7 @@ export class CommanderStore {
       stallThresholdSec: clampInt(saved.stallThresholdSec, 30, 3600, 180),
       port: Number.isInteger(saved.port) && saved.port >= 0 && saved.port <= 65535 ? saved.port : DEFAULT_PORT,
       commanderWorkflowPrompt: resolvedWorkflowPrompt,
-      workerDeliveryPrompt:
-        typeof saved.workerDeliveryPrompt === 'string'
-          ? saved.workerDeliveryPrompt
-          : DEFAULT_WORKER_DELIVERY_PROMPT,
+      workerDeliveryPrompt: resolvedWorkerPrompt,
       promptTemplateVersion: Math.max(savedPromptVersion, PROMPT_TEMPLATE_VERSION),
       autoAttachWorkerPrompt: typeof saved.autoAttachWorkerPrompt === 'boolean' ? saved.autoAttachWorkerPrompt : true,
     };
