@@ -20,7 +20,7 @@ import { detectExternalClients, installExternalClientMcp, upsertCodexTomlSection
 import { deriveTaskTitle, detectPrematureStop } from '../dsh-plugin/lib/dsh-adapter.js';
 import { buildToastPayload, sendDesktopNotification } from '../dsh-plugin/lib/notifier.js';
 import { CommanderStore } from '../dsh-plugin/lib/store.js';
-import { runVerifyCommand } from '../dsh-plugin/lib/verify-gate.js';
+import { decodeProcessOutput, runVerifyCommand } from '../dsh-plugin/lib/verify-gate.js';
 import { createIsolatedWorktree, listIsolatedWorktrees, removeIsolatedWorktree } from '../dsh-plugin/lib/worktree-manager.js';
 
 function mkTempDir(prefix) {
@@ -68,6 +68,28 @@ describe('verify-gate (Windows && compatibility & process-tree timeout)', () => 
       assert.equal(res.passed, false);
       assert.equal(res.timedOut, true);
       assert.ok(elapsed < 8000, `Expected quick timeout termination, got ${elapsed}ms`);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves $variables inside explicit powershell -Command and handles && + Test-Path + GBK decoding', async () => {
+    const tmp = mkTempDir('verify-ps-xml');
+    try {
+      fs.writeFileSync(path.join(tmp, 'win.xml'), '<configs><setattribute name="pos">-517, 74</setattribute></configs>', 'utf8');
+      const psCmd = `powershell -NoProfile -Command "[xml]$x = Get-Content -LiteralPath 'win.xml' -Raw -Encoding UTF8; $p = ($x.configs.setattribute | Where-Object { $_.name -eq 'pos' }).InnerText; if ($p -ne '-517, 74') { Write-Error ('Unexpected: ' + $p); exit 1 }; Write-Host ('OK pos=' + $p)"`;
+      const res1 = await runVerifyCommand(psCmd, tmp, 20);
+      assert.equal(res1.passed, true, `psCmd failed: ${res1.outputPreview}`);
+      assert.match(res1.outputPreview, /OK pos=-517, 74/);
+
+      const mixedCmd = `echo step1 && powershell -NoProfile -Command "if (!(Test-Path 'win.xml')) { exit 1 }; Write-Host 'MIXED_OK'"`;
+      const res2 = await runVerifyCommand(mixedCmd, tmp, 20);
+      assert.equal(res2.passed, true, `mixedCmd failed: ${res2.outputPreview}`);
+      assert.match(res2.outputPreview, /MIXED_OK/);
+
+      // GB18030/GBK Windows stderr bytes should decode cleanly to Chinese instead of replacement chars
+      const decoded = decodeProcessOutput(Buffer.from([0xB2, 0xE2, 0xCA, 0xD4, 0xD6, 0xD0, 0xCE, 0xC4]));
+      assert.equal(decoded, '测试中文');
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

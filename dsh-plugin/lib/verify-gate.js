@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 
 const MAX_OUTPUT_CHARS = 3500;
+const MAX_BUFFER_BYTES = 32 * 1024;
 
 let cachedPwshAvailable = null;
 
@@ -24,8 +25,36 @@ function hasPwsh() {
   return cachedPwshAvailable;
 }
 
-function looksLikePowerShell(cmd) {
+function startsWithPowerShell(cmd) {
+  return /^\s*(?:["']?[^"'\s]*[/\\])?(?:powershell|pwsh)(?:\.exe)?(?:\s|$)/i.test(cmd);
+}
+
+function looksLikeBarePowerShell(cmd) {
+  if (startsWithPowerShell(cmd)) return false;
+  if (/&&|\|\|/.test(cmd)) return false;
   return /(^|\s)(\$env:|\$PS|Get-|Set-|Test-|Write-|Select-|Where-|ForEach-Object|Remove-Item|Copy-Item|New-Item)/i.test(cmd);
+}
+
+export function decodeProcessOutput(buf) {
+  if (!buf || buf.length === 0) return '';
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder('gb18030').decode(buf);
+    } catch {
+      return buf.toString('utf8');
+    }
+  }
+}
+
+function appendBoundedBuffer(prev, chunk) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  const next = prev.length ? Buffer.concat([prev, buf]) : buf;
+  if (next.length > MAX_BUFFER_BYTES) {
+    return next.subarray(next.length - MAX_BUFFER_BYTES);
+  }
+  return next;
 }
 
 function killProcessTree(child) {
@@ -58,10 +87,12 @@ function killProcessTree(child) {
 
 /**
  * Run a silent, non-intrusive verification command (build / lint / test) inside `cwd`.
- * - On Windows, defaults to `cmd.exe /d /s /c` so POSIX-style `&&` chains like `npm run build && npm test`
- *   work natively without PowerShell 5.1 syntax errors. Falls back to pwsh/powershell for explicit PS cmdlets.
- * - On timeout, kills the full child process tree (`taskkill /T /F` on Windows, process group kill on POSIX)
- *   so background servers / node / playwright grandchildren never leak as orphans.
+ * - On Windows:
+ *   1) Explicit `powershell ...` commands & `&&` chains run via `cmd.exe` (`shell: true`) so
+ *      outer PowerShell NEVER interpolates inner `$x`/`$p` variables and `&&` works natively.
+ *   2) Bare PowerShell snippets run via `-EncodedCommand` (UTF-16LE Base64) with UTF-8 output encoding.
+ *   3) Output buffers auto-detect UTF-8 vs Windows CP936/GB18030 to prevent Chinese mojibake ().
+ * - On timeout, kills the full child process tree (`taskkill /T /F` on Windows, process group kill on POSIX).
  */
 export function runVerifyCommand(command, cwd, timeoutSec = 120, options = {}) {
   return new Promise((resolve) => {
@@ -96,10 +127,16 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120, options = {}) {
     let shellUsed;
 
     if (isWin) {
-      const preferPs = options?.shell === 'powershell' || looksLikePowerShell(cmd);
-      if (preferPs) {
+      const useBarePs = options?.shell === 'powershell' || looksLikeBarePowerShell(cmd);
+      if (useBarePs) {
         shellUsed = hasPwsh() ? 'pwsh.exe' : 'powershell.exe';
-        child = spawn(shellUsed, ['-NoProfile', '-NonInteractive', '-Command', cmd], {
+        const wrappedPs = [
+          '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+          '$OutputEncoding = [System.Text.Encoding]::UTF8',
+          cmd,
+        ].join('\n');
+        const encoded = Buffer.from(wrappedPs, 'utf16le').toString('base64');
+        child = spawn(shellUsed, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
           cwd,
           windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -111,7 +148,7 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120, options = {}) {
         });
       } else {
         shellUsed = process.env.ComSpec || 'cmd.exe';
-        // Using `shell: true` lets Node.js pass verbatim cmd.exe /d /s /c arguments so quotes & && work natively
+        // `shell: true` passes verbatim cmd.exe /d /s /c args: preserves `$vars` inside `powershell -Command "..."` and supports `&&`.
         child = spawn(cmd, {
           cwd,
           shell: true,
@@ -138,27 +175,21 @@ export function runVerifyCommand(command, cwd, timeoutSec = 120, options = {}) {
       });
     }
 
-    let stdout = '';
-    let stderr = '';
+    let stdoutBuf = Buffer.alloc(0);
+    let stderrBuf = Buffer.alloc(0);
     let timedOut = false;
     let settled = false;
 
-    const appendBounded = (prev, chunk) => {
-      const next = prev + chunk.toString('utf8');
-      if (next.length > MAX_OUTPUT_CHARS * 2) {
-        return next.slice(-MAX_OUTPUT_CHARS * 2);
-      }
-      return next;
-    };
-
-    child.stdout?.on('data', (c) => { stdout = appendBounded(stdout, c); });
-    child.stderr?.on('data', (c) => { stderr = appendBounded(stderr, c); });
+    child.stdout?.on('data', (c) => { stdoutBuf = appendBoundedBuffer(stdoutBuf, c); });
+    child.stderr?.on('data', (c) => { stderrBuf = appendBoundedBuffer(stderrBuf, c); });
 
     const finish = (exitCode, extraNote = '') => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const combined = [stdout.trim(), stderr.trim(), extraNote].filter(Boolean).join('\n--- stderr ---\n').trim();
+      const stdout = decodeProcessOutput(stdoutBuf).trim();
+      const stderr = decodeProcessOutput(stderrBuf).trim();
+      const combined = [stdout, stderr, extraNote].filter(Boolean).join('\n--- stderr ---\n').trim();
       const outputPreview = combined.length > MAX_OUTPUT_CHARS
         ? `... [truncated]\n${combined.slice(-MAX_OUTPUT_CHARS)}`
         : combined;
