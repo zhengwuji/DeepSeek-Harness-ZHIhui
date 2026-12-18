@@ -388,7 +388,7 @@ window.__ModuleLoader__.load({
           autoContinueEnabled: cfg.autoContinueEnabled !== false,
           autoVerifyEnabled: cfg.autoVerifyEnabled !== false,
           defaultVerifyCommand: cfg.defaultVerifyCommand || '',
-          budgetGuardEnabled: cfg.budgetGuardEnabled !== false,
+          budgetGuardEnabled: Boolean(cfg.budgetGuardEnabled),
           workspaceSerialLock: cfg.workspaceSerialLock !== false,
           desktopNotificationsEnabled: cfg.desktopNotificationsEnabled !== false,
           notifySound: Boolean(cfg.notifySound),
