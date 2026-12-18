@@ -23,8 +23,10 @@
      node scripts/install-all.mjs --antigravity-only
 
      # 全量安装 DSH 插件 + Antigravity 插件（需先退出 DSH Desktop）
+     # ⚠️ 外部 AI 若要帮用户执行安装/重启，必须先查 dsh_status 确认 runningTasks === 0，严禁打断运行中任务
      node scripts/install-all.mjs
      ```
+   - **非正常强退后的锁文件排错**：若强杀进程后重开 DSH Desktop 弹窗报错 `profile-in-use: .desktop-profile-use.lock`，先确认后台已无 `DSH Desktop.exe` 及命令行含 `dsh-desktop` 的残留 `node.exe` 进程，再删除 `%APPDATA%\dsh-desktop\harness\profiles\desktop\.desktop-profile-use.lock` 与旧 `bridge.json` 后重新启动即可。
 
 ---
 
@@ -63,7 +65,7 @@
 
 1. **先查状态再派单**：派单前必须先调用 `dsh_status` 确认桥接在线、用户手选模型、角色模型、健康度断路器与并发槽位。
 2. **尊重用户手选模型**：调用 `dsh_dispatch_task` 时**默认不要传入 `provider` / `model`**（除非用户明确要求临时覆盖）。若需要按任务切换模型类型，请优先传 `role: "coding" | "vision" | "reasoning"`。
-3. **编码期禁止鼠键劫持，但不得以“不弹窗”豁免最终真机实测**：在派单 `prompt` 中禁止 DSH 调用全局鼠键注入 API 干扰用户；但在全部开发与编译完成后，**绝对禁止总指挥 AI 以“不弹窗/不抢焦点”为由跳过打开软件或游戏实测**。
+3. **规则边界清晰：仅编码期禁止鼠键劫持，绝不以“不弹窗”豁免最终真机实测**：在派单 `prompt` 中禁止 DSH 在后台写代码、编译时调用全局鼠键注入 API 或弹窗抢焦点；但**这条限制仅约束 DSH 编码阶段**——全部开发与编译完成后，**绝对禁止总指挥 AI 以“不弹窗/不抢焦点”或用户提示词里写过“严禁启动弹窗”为由跳过自己打开软件或游戏实测**。
 4. **全程盯紧、不半途搁置**：
    - 若返回 `status: "running"` 或 `reason: "timeout"`：立刻继续调用 `dsh_wait_session`。
    - 若返回 `status: "input-required"`：查看 `pendingInput`，安全操作可调用 `dsh_respond_input` 远程批准，高危或拿不准的操作先询问用户。
@@ -90,8 +92,8 @@
              ┌──────────┴──────────┐
              ▼                     ▼
        发现问题/验收失败        全部通过 & 实测正常
-       dsh_followup_task         5. 清理临时 worktree 后向用户交付
-       (或 dsh_rollback_task)
+       dsh_followup_task         5. 清理临时 worktree 与已完工远程会话
+       (或 dsh_rollback_task)       (dsh_cleanup_worktree + dsh_delete_session) 后交付
 ```
 
 ---
@@ -152,9 +154,27 @@
 
 ---
 
-## 七、典型场景调用示例（MCP JSON 参数）
+## 七、外部 AI 开场指令模板与典型场景示例
 
-### 场景 1：单任务派单 + 自动验收门禁
+### 场景 0：用户发给新对话「总指挥 AI」的开场白模板（可直接复制）
+
+当你新开一个外部 AI 对话框（如 Antigravity）并希望它接管调度 DSH Desktop 时，直接复制修改以下模板发给它即可：
+
+```text
+请先阅读 f:\源码\DeepSeek-Harness指挥中心\AI使用教程.md，并作为总指挥通过本机 dsh-commander 指挥 DSH Desktop 完成以下任务。
+
+【协同铁律】
+1. 先调 dsh_status 确认桥接在线，严格使用我在 DSH 界面里已选好的模型，不要覆盖 provider/model。
+2. 工作目录：<填写目标项目路径>，需要时传入明确可执行的 verifyCommand 作为自动验收门禁（优先原生命令或单条 powershell -Command，避免双层壳嵌套）。
+3. 派单指令中要求 DSH 编码与编译期严禁抢占我的鼠标、键盘与正常窗口焦点；全程用 dsh_wait_session 盯紧，遇 input-required 帮我安全把关，提前停步立即催促继续，完工后先审 dsh_get_diff 与 verifyResult。
+4. ⚠️ 上述“不弹窗/不抢焦点”仅限 DSH 编码阶段；全部开发通过后，必须由你（总指挥 AI）自己亲手打开目标软件/游戏/页面完成真实运行实测并关闭临时进程（发现问题直接修复或打回重测），绝不能未测就交给我去测！
+5. 全部验收与实测零报错通过后，如无需继续回滚，请按需调用 dsh_delete_session 清理本轮已完工的远程会话（保留现场备份即可）再向我汇报。
+
+【本轮需求】
+<在这里写具体开发或修复需求>
+```
+
+### 场景 1：单任务派单 + 自动验收门禁（含 Windows `verifyCommand` 规范）
 ```json
 {
   "prompt": "在 src/utils/format.js 新增千分位格式化函数并补充单元测试；严禁抢占用户鼠键与正常窗口，完成后请自测通过并在末尾附上 [[TASK_DONE]]。",
@@ -164,7 +184,11 @@
   "wait": true
 }
 ```
-> 提示：若项目根目录放置了 `.dsh-commander.json`，可自动继承其中的 `verifyCommand`、角色模型和预算，无需每次重复传参。
+> **Windows `verifyCommand` 编写铁律（避坑必看）**：
+> 1. **优先写原生单命令或 `&&` 链**：如 `go test ./... && go build ./cmd/server`、`dotnet build -c Release`、`node --test` 或独立脚本 `powershell -NoProfile -File verify.ps1`。
+> 2. **禁止外层再套一层 shell 包裹 `$变量`**（例如在 bash/PowerShell 里面再拼双引号 `powershell -Command "...$x..."`），否则外层会在启动前提前把 `$x` 展开为空字符串，引发 `ParserError` 与中文乱码。
+> 3. **内联单引号/双引号 `powershell -NoProfile -Command '...'` 时保持单独一条命令**：如果命令体里包含管道 `|`（如 `Get-Content ... | ConvertFrom-Json`），请写成**单独一条** `powershell` / `pwsh` `-Command`（不要在后面再混接 `&&`），门禁底层会自动解包转为 `-EncodedCommand` 并按 UTF-8 解码输出，彻底避免被 `cmd.exe` 按 `|` 劈断。
+> 4. **自动继承**：若项目根目录放置了 `.dsh-commander.json`，可自动继承其中的 `verifyCommand`、角色模型和预算，无需每次重复传参。
 
 ### 场景 2：带截图参考的视觉修复
 ```json
@@ -226,10 +250,14 @@
   "verifyTimeoutSec": 180,
   "maxVerifyRetries": 3,
   "permissionPreset": "full-access",
-  "maxTaskTokens": 800000,
+  "maxTaskTokens": 3000000,
   "maxTaskDurationMin": 45
 }
 ```
+
+> **关于「单任务防烧额度熔断（`budgetGuardEnabled`）」的重要说明**：
+> - 从当前版本起，全局面板中 **「单任务防烧额度熔断」默认不开启**（`budgetGuardEnabled: false`），避免多步骤长任务误伤中止；仅当你在「指挥中心 → 项目与高级」手动勾选保存后才会生效。
+> - 如果开启了防烧熔断，注意多工具长任务（例如连续执行 200+ 次读写/测试）会把每次调用的上下文 `inputTokens` 累加统计；此时建议将「单任务最大 Token」设为 `3000000` 以上或 `0`（不限），避免仅使用 `500000` 在十余分钟时触发误熔断。
 
 ---
 
@@ -237,7 +265,18 @@
 
 | 现象 / 状态 | 原因与处理方式 |
 | :--- | :--- |
-| 报错未找到 `bridge.json` 或 `ECONNREFUSED` | 确认 DSH Desktop 已打开且插件 `dsh-commander` 已启用；若刚更新插件需重启 DSH Desktop。 |
-| `status: "budget-tripped"` | 触发单任务 Token / 轮次 / 时长熔断防烧额度。审阅当前进度后，如需继续可传 `resetBudget: true` 调 `dsh_followup_task`（追加 3 轮宽限），或由指挥 AI 接手收尾。 |
+| 报错未找到 `bridge.json` 或 `ECONNREFUSED` | 确认 DSH Desktop 已打开且插件 `dsh-commander` 已启用；若刚更新插件需先确认 `runningTasks === 0` 再重启 DSH Desktop。 |
+| 启动 DSH 弹窗 `profile-in-use: .desktop-profile-use.lock` | 多因强杀进程残留 0 字节锁文件。确认任务管理器中无 `DSH Desktop.exe` 及引用 `dsh-desktop` 的 `node.exe` 后，删除该锁文件与旧 `bridge.json` 再启动。 |
+| 前台聊天窗口没看到 DSH 在干活 / 左侧找不到对话 | **属正常静默行为**：后台派单不会强行抢切用户当前页面，且新活动工作区在左侧栏默认折叠。点开左侧对应工作区目录即可看完整对话，或在「指挥中心 → 任务监控」看 `实时日志` 与 `Diff`。 |
+| 总指挥连续输出 `dsh_wait_session` 等待超时的提醒 | **属正常盯盘心跳**：默认单次等待 `150s` 返回 `running` 后会继续下一轮 `dsh_wait_session`，并非重复派单或卡死。 |
+| 门禁反复打回或报 `'ConvertFrom-Json' 不是内部或外部命令` / `ParserError` 乱码 | 检查 `verifyCommand` 是否外层套了双层壳（吞掉 `$变量`）或把单引号 `powershell -Command '...'` 与 `&&` 混写；按「场景 1」规范改成原生命令或单条 `powershell -NoProfile -Command` 并使用新版插件。打回计数已持久化累计，达 `maxVerifyRetries` 上限后应由总指挥亲自修复兜底。 |
+| `status: "budget-tripped"` | 说明面板中手动开启了「单任务防烧额度熔断」（全局默认已关闭）并超出上限。审阅当前进度后，可传 `resetBudget: true` 调 `dsh_followup_task` 续跑（追加 3 轮宽限），或去「指挥中心 → 项目与高级」取消勾选熔断 / 将上限改为 `0` 并点「保存全部设置」。 |
 | 主模型连续报错 `429/403/5xx` | 已自动切备用并把故障模型放入断路器冷却；若恢复可用，可调用 `dsh_model_health`（`action: "reset"`）解除冷却。 |
 | 非 Git 大目录提示部分快照 | 超过 `1500` 文件或 `25MB` 时跳过超限文件备份，回滚仅能恢复已备份文件（会在返回中标明 `partialRollback` / `skippedUnbacked`）。 |
+
+---
+
+## 十、总指挥 AI 长链路协同稳定性建议
+
+- **模型选型**：使用 Antigravity 等外部 AI 担任总指挥进行多轮调度、审 Diff 与开机实测时，建议优先选用稳定性更高的旗舰模型（例如 Gemini 4 Neon / Claude Opus），尽量避开在超长上下文下容易发生模板标签泄漏（如直接吐出 `<USER_REQUEST>`）的轻量/Hydrogen 档模型。
+- **及时压缩与交接**：当单轮总指挥对话超过约 `15 万 tokens` 或上千步工具调用后，建议执行上下文压缩（如 `/compact`），或在 DSH 当前批次回合交付并调用 `dsh_delete_session` 清理完成后新开会话接力，避免长对话退化。
