@@ -4,12 +4,69 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '2.4.0';
+export const PLUGIN_VERSION = '2.5.0';
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
 export const MAX_FALLBACK_MODELS = 3;
 export const MAX_FAVORITE_MODELS = 8;
 export const MAX_WORKSPACE_PROFILES = 50;
+
+export const DEFAULT_MODEL_PRICING = {
+  'deepseek-chat': { inputPerM: 0.27, outputPerM: 1.1, cacheReadPer1M: 0.07, cacheWritePer1M: 0.27 },
+  'deepseek-reasoner': { inputPerM: 0.55, outputPerM: 2.19, cacheReadPer1M: 0.14, cacheWritePer1M: 0.55 },
+  'gpt-4o': { inputPerM: 2.5, outputPerM: 10, cacheReadPer1M: 1.25, cacheWritePer1M: 2.5 },
+  'gpt-4.1': { inputPerM: 2, outputPerM: 8, cacheReadPer1M: 0.5, cacheWritePer1M: 2 },
+  'gpt-5': { inputPerM: 1.25, outputPerM: 10, cacheReadPer1M: 0.125, cacheWritePer1M: 1.25 },
+  'claude-sonnet-4': { inputPerM: 3, outputPerM: 15, cacheReadPer1M: 0.3, cacheWritePer1M: 3.75 },
+  'claude-opus-4': { inputPerM: 15, outputPerM: 75, cacheReadPer1M: 1.5, cacheWritePer1M: 18.75 },
+  'gemini-2.5-pro': { inputPerM: 1.25, outputPerM: 10, cacheReadPer1M: 0.3125, cacheWritePer1M: 1.25 },
+  'gemini-2.5-flash': { inputPerM: 0.3, outputPerM: 2.5, cacheReadPer1M: 0.075, cacheWritePer1M: 0.3 },
+  'qwen': { inputPerM: 0.4, outputPerM: 1.2, cacheReadPer1M: 0.08, cacheWritePer1M: 0.4 },
+  'glm': { inputPerM: 0.5, outputPerM: 2, cacheReadPer1M: 0.1, cacheWritePer1M: 0.5 },
+};
+
+export const DEFAULT_TASK_TEMPLATES = [
+  {
+    id: 'bug-fix',
+    name: '缺陷修复',
+    description: '定位根因并做最小化外科手术式修复，补充回归测试。',
+    promptPrefix: '请先定位根因，再进行最小化、安全且无副作用的修复，并补充或运行相关回归测试确认问题彻底解决。',
+    role: 'coding',
+    verifyCommand: '',
+    priority: 5,
+    builtin: true,
+  },
+  {
+    id: 'add-tests',
+    name: '补充测试',
+    description: '为指定模块补充核心路径与边界条件单元测试。',
+    promptPrefix: '请为目标模块补充覆盖正常路径、异常分支与边界条件的单元测试，并确保全部测试通过。',
+    role: 'coding',
+    verifyCommand: '',
+    priority: 0,
+    builtin: true,
+  },
+  {
+    id: 'ui-polish',
+    name: '界面打磨',
+    description: '优化布局、视觉层次、交互反馈与可访问性。',
+    promptPrefix: '请在保持现有功能结构的前提下优化界面布局、视觉对比度、交互反馈与窄屏适配，并核查控制台无报错。',
+    role: 'vision',
+    verifyCommand: '',
+    priority: 0,
+    builtin: true,
+  },
+  {
+    id: 'code-review',
+    name: '代码审查',
+    description: '审查安全性、边界条件、性能隐患与可维护性。',
+    promptPrefix: '请从正确性、安全性、竞态/资源泄漏、边界条件与可维护性角度深入审查目标代码，给出可执行修复方案并完成关键修复。',
+    role: 'reasoning',
+    verifyCommand: '',
+    priority: 2,
+    builtin: true,
+  },
+];
 
 export const PROMPT_TEMPLATE_VERSION = 3;
 
@@ -81,18 +138,56 @@ function sanitizeFavoriteEntry(f, idx) {
 function sanitizeModelPricing(raw) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const roundRate = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v * 10000) / 10000 : 0);
   for (const [key, val] of Object.entries(raw)) {
     const cleanKey = String(key || '').trim();
     if (!cleanKey || !val || typeof val !== 'object') continue;
     const inputPerM = Number(val.inputPerM);
     const outputPerM = Number(val.outputPerM);
-    if (!Number.isFinite(inputPerM) && !Number.isFinite(outputPerM)) continue;
-    out[cleanKey] = {
-      inputPerM: Number.isFinite(inputPerM) && inputPerM >= 0 ? Math.round(inputPerM * 10000) / 10000 : 0,
-      outputPerM: Number.isFinite(outputPerM) && outputPerM >= 0 ? Math.round(outputPerM * 10000) / 10000 : 0,
+    const cacheReadRaw = val.cacheReadPer1M !== undefined ? val.cacheReadPer1M : val.cacheReadPerM;
+    const cacheWriteRaw = val.cacheWritePer1M !== undefined ? val.cacheWritePer1M : val.cacheWritePerM;
+    const cacheReadPer1M = Number(cacheReadRaw);
+    const cacheWritePer1M = Number(cacheWriteRaw);
+    if (
+      !Number.isFinite(inputPerM)
+      && !Number.isFinite(outputPerM)
+      && !Number.isFinite(cacheReadPer1M)
+      && !Number.isFinite(cacheWritePer1M)
+    ) continue;
+    const entry = {
+      inputPerM: roundRate(inputPerM),
+      outputPerM: roundRate(outputPerM),
     };
+    if (Number.isFinite(cacheReadPer1M) && cacheReadPer1M >= 0) {
+      entry.cacheReadPer1M = roundRate(cacheReadPer1M);
+    }
+    if (Number.isFinite(cacheWritePer1M) && cacheWritePer1M >= 0) {
+      entry.cacheWritePer1M = roundRate(cacheWritePer1M);
+    }
+    out[cleanKey] = entry;
   }
   return out;
+}
+
+function sanitizeTemplate(raw, idx = 0) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' && raw.id.trim()
+    ? raw.id.trim().slice(0, 64)
+    : `tpl_${idx}_${Date.now().toString(36)}`;
+  const name = typeof raw.name === 'string' && raw.name.trim()
+    ? raw.name.trim().slice(0, 48)
+    : id;
+  const role = ['coding', 'vision', 'reasoning', ''].includes(raw.role) ? raw.role : '';
+  return {
+    id,
+    name,
+    description: typeof raw.description === 'string' ? raw.description.trim().slice(0, 300) : '',
+    promptPrefix: typeof raw.promptPrefix === 'string' ? raw.promptPrefix.trim().slice(0, 2000) : '',
+    role,
+    verifyCommand: typeof raw.verifyCommand === 'string' ? raw.verifyCommand.trim().slice(0, 500) : '',
+    priority: clampInt(raw.priority, -10, 10, 0),
+    builtin: Boolean(raw.builtin),
+  };
 }
 
 function normalizePathForMatch(p) {
@@ -133,7 +228,13 @@ export function sanitizeWorkspaceProfile(raw, idx = 0) {
     reasoningEffort: typeof raw.reasoningEffort === 'string' ? raw.reasoningEffort.trim() : '',
     roleModels: raw.roleModels ? sanitizeRoleModels(raw.roleModels) : null,
     maxTaskTokens: parseOptionalInt(raw.maxTaskTokens, 0, 50000000, -1),
+    maxTaskTurns: parseOptionalInt(raw.maxTaskTurns, 0, 100, -1),
     maxTaskDurationMin: parseOptionalInt(raw.maxTaskDurationMin, 0, 480, -1),
+    autoVerifyEnabled: typeof raw.autoVerifyEnabled === 'boolean' ? raw.autoVerifyEnabled : null,
+    priority: raw.priority === undefined || raw.priority === null || raw.priority === ''
+      ? 0
+      : clampInt(raw.priority, -10, 10, 0),
+    defaultTemplateId: typeof raw.defaultTemplateId === 'string' ? raw.defaultTemplateId.trim().slice(0, 64) : '',
   };
   return profile;
 }
@@ -150,6 +251,19 @@ function todayKey() {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+export function parseLocalDayStartMs(dayStr) {
+  if (typeof dayStr !== 'string') return NaN;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayStr.trim());
+  if (!m) return NaN;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!Number.isInteger(y) || !Number.isInteger(mo) || !Number.isInteger(d)) return NaN;
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return NaN;
+  return dt.getTime();
 }
 
 export function defaultConfig() {
@@ -188,6 +302,8 @@ export function defaultConfig() {
     workspaceProfiles: [],
     maxConcurrentTasks: 3,
     workspaceSerialLock: true,
+    queuePaused: false,
+    autoResumeOnRestart: false,
     desktopNotificationsEnabled: true,
     notifySound: false,
     stallThresholdSec: 180,
@@ -200,6 +316,12 @@ export function defaultConfig() {
   };
 }
 
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+
 function atomicWriteJson(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -208,30 +330,24 @@ function atomicWriteJson(filePath, data) {
   const payload = JSON.stringify(data, null, 2);
   fs.writeFileSync(tmp, payload, 'utf8');
 
+  const maxRetries = 6;
   let lastErr = null;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
       fs.renameSync(tmp, filePath);
       return;
     } catch (err) {
       lastErr = err;
-      if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
-        // Brief busy-wait fallback for transient Windows file lock
-        const until = Date.now() + 15 * (attempt + 1);
-        while (Date.now() < until) { /* spin */ }
+      if ((err?.code === 'EPERM' || err?.code === 'EBUSY') && attempt < maxRetries) {
+        sleepSync(20 * (attempt + 1));
         continue;
       }
       break;
     }
   }
-  try {
-    // Fallback direct write if Windows AV/indexer holds rename lock
-    fs.writeFileSync(filePath, payload, 'utf8');
-  } catch (writeErr) {
-    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-    throw lastErr || writeErr;
-  }
   try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  const code = lastErr?.code ? ` [${lastErr.code}]` : '';
+  throw new Error(`Atomic write failed for ${filePath}${code}: ${lastErr?.message || String(lastErr)}`);
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -262,10 +378,14 @@ export class CommanderStore {
     this.bridgePath = path.join(stateDir, 'bridge.json');
     this.tasksPath = path.join(stateDir, 'tasks.json');
     this.metricsPath = path.join(stateDir, 'metrics.json');
+    this.templatesPath = path.join(stateDir, 'templates.json');
+    this.worktreesPath = path.join(stateDir, 'worktrees.json');
+    this.activeTasksPath = path.join(stateDir, 'active-tasks.json');
     this.checkpointsDir = path.join(stateDir, 'checkpoints');
     this.config = this.loadConfig();
     this.tasks = this.loadTasks();
     this.metrics = this.loadMetrics();
+    this.templates = this._loadCustomTemplates();
     this.token = randomBytes(24).toString('hex');
     this._tasksPersistTimer = null;
     this._metricsPersistTimer = null;
@@ -352,6 +472,8 @@ export class CommanderStore {
       workspaceProfiles: profiles,
       maxConcurrentTasks: clampInt(saved.maxConcurrentTasks, 1, 6, 3),
       workspaceSerialLock: typeof saved.workspaceSerialLock === 'boolean' ? saved.workspaceSerialLock : true,
+      queuePaused: typeof saved.queuePaused === 'boolean' ? saved.queuePaused : false,
+      autoResumeOnRestart: typeof saved.autoResumeOnRestart === 'boolean' ? saved.autoResumeOnRestart : false,
       desktopNotificationsEnabled: typeof saved.desktopNotificationsEnabled === 'boolean' ? saved.desktopNotificationsEnabled : true,
       notifySound: typeof saved.notifySound === 'boolean' ? saved.notifySound : false,
       stallThresholdSec: clampInt(saved.stallThresholdSec, 30, 3600, 180),
@@ -418,6 +540,8 @@ export class CommanderStore {
     next.modelCooldownSec = clampInt(next.modelCooldownSec, 0, 1800, this.config.modelCooldownSec);
     next.maxConcurrentTasks = clampInt(next.maxConcurrentTasks, 1, 6, this.config.maxConcurrentTasks);
     next.workspaceSerialLock = typeof next.workspaceSerialLock === 'boolean' ? next.workspaceSerialLock : this.config.workspaceSerialLock;
+    next.queuePaused = typeof next.queuePaused === 'boolean' ? next.queuePaused : this.config.queuePaused;
+    next.autoResumeOnRestart = typeof next.autoResumeOnRestart === 'boolean' ? next.autoResumeOnRestart : this.config.autoResumeOnRestart;
     next.desktopNotificationsEnabled = typeof next.desktopNotificationsEnabled === 'boolean'
       ? next.desktopNotificationsEnabled
       : this.config.desktopNotificationsEnabled;
@@ -448,24 +572,31 @@ export class CommanderStore {
     const profiles = Array.isArray(this.config.workspaceProfiles) ? this.config.workspaceProfiles : [];
     const normCwd = normalizePathForMatch(cwd);
     let bestConfigProfile = null;
-    let bestScore = -1;
+    let bestCwdLen = -1;
+    let bestWsMatched = false;
 
     for (const p of profiles) {
+      let cwdLen = 0;
+      let wsMatched = false;
       if (workspaceId && p.workspaceId && p.workspaceId === workspaceId) {
-        if (10000 > bestScore) {
-          bestScore = 10000;
-          bestConfigProfile = p;
-        }
+        wsMatched = true;
       }
       if (normCwd && p.matchCwd) {
         const normP = normalizePathForMatch(p.matchCwd);
         if (normCwd === normP || normCwd.startsWith(`${normP}/`)) {
-          const score = normP.length;
-          if (score > bestScore) {
-            bestScore = score;
-            bestConfigProfile = p;
-          }
+          cwdLen = normP.length;
         }
+      }
+      if (cwdLen === 0 && !wsMatched) continue;
+      // Prefer longest normalized matchCwd over generic workspaceId match; break ties with workspaceId match.
+      if (
+        bestConfigProfile === null
+        || cwdLen > bestCwdLen
+        || (cwdLen === bestCwdLen && wsMatched && !bestWsMatched)
+      ) {
+        bestCwdLen = cwdLen;
+        bestWsMatched = wsMatched;
+        bestConfigProfile = p;
       }
     }
 
@@ -476,13 +607,16 @@ export class CommanderStore {
 
     // Merge: repo-local overrides config profile where non-empty
     const merged = { ...bestConfigProfile };
-    for (const k of ['verifyCommand', 'permissionPreset', 'provider', 'model', 'reasoningEffort']) {
+    for (const k of ['verifyCommand', 'permissionPreset', 'provider', 'model', 'reasoningEffort', 'defaultTemplateId']) {
       if (repoLocal[k]) merged[k] = repoLocal[k];
     }
     if (repoLocal.verifyTimeoutSec > 0) merged.verifyTimeoutSec = repoLocal.verifyTimeoutSec;
     if (repoLocal.maxVerifyRetries >= 0) merged.maxVerifyRetries = repoLocal.maxVerifyRetries;
     if (repoLocal.maxTaskTokens >= 0) merged.maxTaskTokens = repoLocal.maxTaskTokens;
+    if (repoLocal.maxTaskTurns >= 0) merged.maxTaskTurns = repoLocal.maxTaskTurns;
     if (repoLocal.maxTaskDurationMin >= 0) merged.maxTaskDurationMin = repoLocal.maxTaskDurationMin;
+    if (typeof repoLocal.autoVerifyEnabled === 'boolean') merged.autoVerifyEnabled = repoLocal.autoVerifyEnabled;
+    if (repoLocal.priority !== 0) merged.priority = repoLocal.priority;
     if (repoLocal.roleModels) {
       merged.roleModels = {
         coding: repoLocal.roleModels.coding || merged.roleModels?.coding || null,
@@ -676,8 +810,13 @@ export class CommanderStore {
     budgetTripped = 0,
     inputTokens = 0,
     outputTokens = 0,
+    cacheReadTokens = 0,
+    cacheWriteTokens = 0,
     durationSec = 0,
     modelKey = '',
+    projectKey = '',
+    cwd = '',
+    title = '',
     immediate = false,
   }) {
     const day = todayKey();
@@ -693,11 +832,19 @@ export class CommanderStore {
         budgetTripped: 0,
         inputTokens: 0,
         outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
         durationSec: 0,
         byModel: {},
+        byProject: {},
       };
     }
     const d = this.metrics.days[day];
+    if (!d.byModel || typeof d.byModel !== 'object') d.byModel = {};
+    if (!d.byProject || typeof d.byProject !== 'object') d.byProject = {};
+    d.cacheReadTokens = Number(d.cacheReadTokens) || 0;
+    d.cacheWriteTokens = Number(d.cacheWriteTokens) || 0;
+
     d.dispatches += dispatches;
     d.succeeded += succeeded;
     d.failed += failed;
@@ -708,15 +855,51 @@ export class CommanderStore {
     d.budgetTripped += budgetTripped;
     d.inputTokens += inputTokens;
     d.outputTokens += outputTokens;
+    d.cacheReadTokens += cacheReadTokens;
+    d.cacheWriteTokens += cacheWriteTokens;
     d.durationSec += durationSec;
     if (modelKey) {
       if (!d.byModel[modelKey]) {
-        d.byModel[modelKey] = { dispatches: 0, inputTokens: 0, outputTokens: 0, durationSec: 0 };
+        d.byModel[modelKey] = {
+          dispatches: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          durationSec: 0,
+        };
       }
-      d.byModel[modelKey].dispatches += dispatches;
-      d.byModel[modelKey].inputTokens += inputTokens;
-      d.byModel[modelKey].outputTokens += outputTokens;
-      d.byModel[modelKey].durationSec += durationSec;
+      const m = d.byModel[modelKey];
+      m.dispatches += dispatches;
+      m.inputTokens += inputTokens;
+      m.outputTokens += outputTokens;
+      m.cacheReadTokens = (Number(m.cacheReadTokens) || 0) + cacheReadTokens;
+      m.cacheWriteTokens = (Number(m.cacheWriteTokens) || 0) + cacheWriteTokens;
+      m.durationSec += durationSec;
+    }
+    const resolvedProject = String(projectKey || cwd || title || '').trim();
+    if (resolvedProject) {
+      if (!d.byProject[resolvedProject]) {
+        d.byProject[resolvedProject] = {
+          dispatches: 0,
+          succeeded: 0,
+          failed: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          durationSec: 0,
+        };
+      }
+      const p = d.byProject[resolvedProject];
+      p.dispatches += dispatches;
+      p.succeeded += succeeded;
+      p.failed += failed;
+      p.inputTokens += inputTokens;
+      p.outputTokens += outputTokens;
+      p.cacheReadTokens = (Number(p.cacheReadTokens) || 0) + cacheReadTokens;
+      p.cacheWriteTokens = (Number(p.cacheWriteTokens) || 0) + cacheWriteTokens;
+      p.durationSec += durationSec;
     }
     if (immediate) {
       this.persistMetrics();
@@ -725,13 +908,60 @@ export class CommanderStore {
     }
   }
 
-  estimateModelCost(modelKey, inputTokens, outputTokens) {
-    const pricing = this.config.modelPricing || {};
-    const entry = pricing[modelKey] || pricing[modelKey.split('/').pop()] || null;
-    if (!entry) return null;
-    const cost = ((Number(inputTokens) || 0) / 1e6) * (Number(entry.inputPerM) || 0)
-      + ((Number(outputTokens) || 0) / 1e6) * (Number(entry.outputPerM) || 0);
+  recordUsage(opts = {}) {
+    return this.recordMetric(opts);
+  }
+
+  resolveModelPricing(modelKey) {
+    if (!modelKey || typeof modelKey !== 'string') return null;
+    const keyLower = modelKey.toLowerCase();
+    const baseKey = modelKey.split('/').pop();
+    const baseLower = baseKey.toLowerCase();
+    const userPricing = this.config.modelPricing || {};
+
+    if (userPricing[modelKey]) return { entry: userPricing[modelKey], isDefault: false };
+    if (userPricing[baseKey]) return { entry: userPricing[baseKey], isDefault: false };
+
+    const userSubKeys = Object.keys(userPricing).sort((a, b) => b.length - a.length);
+    for (const k of userSubKeys) {
+      const kl = k.toLowerCase();
+      if (keyLower.includes(kl) || baseLower.includes(kl)) {
+        return { entry: userPricing[k], isDefault: false };
+      }
+    }
+
+    if (DEFAULT_MODEL_PRICING[modelKey]) return { entry: DEFAULT_MODEL_PRICING[modelKey], isDefault: true };
+    if (DEFAULT_MODEL_PRICING[baseKey]) return { entry: DEFAULT_MODEL_PRICING[baseKey], isDefault: true };
+
+    const defaultSubKeys = Object.keys(DEFAULT_MODEL_PRICING).sort((a, b) => b.length - a.length);
+    for (const k of defaultSubKeys) {
+      const kl = k.toLowerCase();
+      if (keyLower.includes(kl) || baseLower.includes(kl)) {
+        return { entry: DEFAULT_MODEL_PRICING[k], isDefault: true };
+      }
+    }
+    return null;
+  }
+
+  estimateCost(modelKey, usage = {}) {
+    const resolved = this.resolveModelPricing(modelKey);
+    if (!resolved) return null;
+    const { entry } = resolved;
+    const inputTokens = Number(usage?.inputTokens) || 0;
+    const outputTokens = Number(usage?.outputTokens) || 0;
+    const cacheReadTokens = Number(usage?.cacheReadTokens) || 0;
+    const cacheWriteTokens = Number(usage?.cacheWriteTokens) || 0;
+    const cacheReadRate = entry.cacheReadPer1M !== undefined ? Number(entry.cacheReadPer1M) : 0;
+    const cacheWriteRate = entry.cacheWritePer1M !== undefined ? Number(entry.cacheWritePer1M) : 0;
+    const cost = (inputTokens / 1e6) * (Number(entry.inputPerM) || 0)
+      + (outputTokens / 1e6) * (Number(entry.outputPerM) || 0)
+      + (cacheReadTokens / 1e6) * (Number.isFinite(cacheReadRate) ? cacheReadRate : 0)
+      + (cacheWriteTokens / 1e6) * (Number.isFinite(cacheWriteRate) ? cacheWriteRate : 0);
     return Math.round(cost * 10000) / 10000;
+  }
+
+  estimateModelCost(modelKey, inputTokens, outputTokens, cacheReadTokens = 0, cacheWriteTokens = 0) {
+    return this.estimateCost(modelKey, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
   }
 
   getStatsSummary() {
@@ -747,57 +977,109 @@ export class CommanderStore {
       budgetTripped: 0,
       inputTokens: 0,
       outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
       durationSec: 0,
       estimatedCost: 0,
     });
     const todayRaw = this.metrics.days[today] || {};
     const todayStats = { ...emptyBucket(), ...todayRaw };
     delete todayStats.byModel;
+    delete todayStats.byProject;
+
+    const estimatedModelsSet = new Set();
 
     // Estimate today's cost from today's byModel map
     let todayCost = 0;
     let hasCostData = false;
     for (const [mk, mv] of Object.entries(todayRaw.byModel || {})) {
-      const c = this.estimateModelCost(mk, mv.inputTokens, mv.outputTokens);
+      const resolved = this.resolveModelPricing(mk);
+      const c = this.estimateCost(mk, mv);
       if (c !== null) {
         todayCost += c;
         hasCostData = true;
+        if (resolved?.isDefault) estimatedModelsSet.add(mk);
       }
     }
     todayStats.estimatedCost = hasCostData ? Math.round(todayCost * 10000) / 10000 : null;
 
     const last7 = emptyBucket();
     const byModelMap = {};
-    const cutoffMs = Date.now() - 7 * 24 * 3600 * 1000;
+    const byProjectMap = {};
+    const cutoffDate = new Date();
+    cutoffDate.setHours(0, 0, 0, 0);
+    cutoffDate.setDate(cutoffDate.getDate() - 6);
+    const cutoffMs = cutoffDate.getTime();
     let last7Cost = 0;
     let last7HasCost = false;
 
     for (const [dayStr, d] of Object.entries(this.metrics.days || {})) {
-      const ts = Date.parse(`${dayStr}T00:00:00Z`);
+      const ts = parseLocalDayStartMs(dayStr);
       if (Number.isFinite(ts) && ts < cutoffMs) continue;
       for (const k of Object.keys(last7)) {
         if (k === 'estimatedCost') continue;
         last7[k] += Number(d[k]) || 0;
       }
       for (const [mk, mv] of Object.entries(d.byModel || {})) {
-        if (!byModelMap[mk]) byModelMap[mk] = { model: mk, dispatches: 0, inputTokens: 0, outputTokens: 0, durationSec: 0 };
+        if (!byModelMap[mk]) {
+          byModelMap[mk] = {
+            model: mk,
+            dispatches: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            durationSec: 0,
+          };
+        }
         byModelMap[mk].dispatches += Number(mv.dispatches) || 0;
         byModelMap[mk].inputTokens += Number(mv.inputTokens) || 0;
         byModelMap[mk].outputTokens += Number(mv.outputTokens) || 0;
+        byModelMap[mk].cacheReadTokens += Number(mv.cacheReadTokens) || 0;
+        byModelMap[mk].cacheWriteTokens += Number(mv.cacheWriteTokens) || 0;
         byModelMap[mk].durationSec += Number(mv.durationSec) || 0;
+      }
+      for (const [pk, pv] of Object.entries(d.byProject || {})) {
+        if (!byProjectMap[pk]) {
+          byProjectMap[pk] = {
+            project: pk,
+            dispatches: 0,
+            succeeded: 0,
+            failed: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 0,
+            durationSec: 0,
+          };
+        }
+        byProjectMap[pk].dispatches += Number(pv.dispatches) || 0;
+        byProjectMap[pk].succeeded += Number(pv.succeeded) || 0;
+        byProjectMap[pk].failed += Number(pv.failed) || 0;
+        byProjectMap[pk].inputTokens += Number(pv.inputTokens) || 0;
+        byProjectMap[pk].outputTokens += Number(pv.outputTokens) || 0;
+        byProjectMap[pk].cacheReadTokens += Number(pv.cacheReadTokens) || 0;
+        byProjectMap[pk].cacheWriteTokens += Number(pv.cacheWriteTokens) || 0;
+        byProjectMap[pk].durationSec += Number(pv.durationSec) || 0;
       }
     }
 
     const byModel = Object.values(byModelMap)
       .map((item) => {
-        const c = this.estimateModelCost(item.model, item.inputTokens, item.outputTokens);
+        const resolved = this.resolveModelPricing(item.model);
+        const c = this.estimateCost(item.model, item);
         if (c !== null) {
           last7Cost += c;
           last7HasCost = true;
+          if (resolved?.isDefault) estimatedModelsSet.add(item.model);
         }
-        return { ...item, estimatedCost: c };
+        return { ...item, estimatedCost: c, costEstimated: Boolean(resolved?.isDefault) };
       })
       .sort((a, b) => (b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens))
+      .slice(0, 8);
+
+    const byProject = Object.values(byProjectMap)
+      .sort((a, b) => ((b.inputTokens + b.outputTokens) - (a.inputTokens + a.outputTokens)) || (b.dispatches - a.dispatches))
       .slice(0, 8);
 
     last7.estimatedCost = last7HasCost ? Math.round(last7Cost * 10000) / 10000 : null;
@@ -807,7 +1089,165 @@ export class CommanderStore {
       today: todayStats,
       last7Days: last7,
       byModel,
+      byProject,
+      costEstimatedModels: [...estimatedModelsSet],
     };
+  }
+
+  exportReport(format = 'json') {
+    const summary = this.getStatsSummary();
+    const normalized = String(format || 'json').toLowerCase();
+    if (normalized === 'markdown' || normalized === 'md') {
+      const fmtCost = (v) => (v === null || v === undefined ? 'N/A' : `$${Number(v).toFixed(4)}`);
+      const lines = [
+        `# DSH Commander Usage Report (${summary.todayDate})`,
+        '',
+        '## Summary',
+        '',
+        '| Window | Dispatches | Succeeded | Failed | Input Tokens | Output Tokens | Est. Cost |',
+        '| --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+        `| Today | ${summary.today.dispatches} | ${summary.today.succeeded} | ${summary.today.failed} | ${summary.today.inputTokens} | ${summary.today.outputTokens} | ${fmtCost(summary.today.estimatedCost)} |`,
+        `| Last 7 Days | ${summary.last7Days.dispatches} | ${summary.last7Days.succeeded} | ${summary.last7Days.failed} | ${summary.last7Days.inputTokens} | ${summary.last7Days.outputTokens} | ${fmtCost(summary.last7Days.estimatedCost)} |`,
+      ];
+      if (summary.byModel.length > 0) {
+        lines.push('', '## By Model (Last 7 Days)', '', '| Model | Dispatches | Input Tokens | Output Tokens | Est. Cost |', '| --- | ---: | ---: | ---: | ---: |');
+        for (const m of summary.byModel) {
+          lines.push(`| ${m.model} | ${m.dispatches} | ${m.inputTokens} | ${m.outputTokens} | ${fmtCost(m.estimatedCost)} |`);
+        }
+      }
+      if (summary.byProject.length > 0) {
+        lines.push('', '## By Project (Last 7 Days)', '', '| Project | Dispatches | Succeeded | Failed | Input Tokens | Output Tokens |', '| --- | ---: | ---: | ---: | ---: | ---: |');
+        for (const p of summary.byProject) {
+          lines.push(`| ${p.project} | ${p.dispatches} | ${p.succeeded} | ${p.failed} | ${p.inputTokens} | ${p.outputTokens} |`);
+        }
+      }
+      if (summary.costEstimatedModels.length > 0) {
+        lines.push('', `> Note: Default reference pricing used for: ${summary.costEstimatedModels.join(', ')}`);
+      }
+      return `${lines.join('\n')}\n`;
+    }
+    return JSON.stringify({ exportedAt: new Date().toISOString(), ...summary }, null, 2);
+  }
+
+  _loadCustomTemplates() {
+    const saved = readJsonSafe(this.templatesPath, null);
+    if (!Array.isArray(saved?.templates)) return [];
+    return saved.templates.map((t, i) => sanitizeTemplate({ ...t, builtin: false }, i)).filter(Boolean);
+  }
+
+  _persistTemplates() {
+    atomicWriteJson(this.templatesPath, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      templates: this.templates,
+    });
+  }
+
+  listTemplates() {
+    const map = new Map();
+    for (const tpl of DEFAULT_TASK_TEMPLATES) {
+      map.set(tpl.id, { ...tpl });
+    }
+    for (const tpl of this.templates) {
+      map.set(tpl.id, { ...tpl });
+    }
+    return [...map.values()];
+  }
+
+  upsertTemplate(tpl) {
+    const sanitized = sanitizeTemplate({ ...tpl, builtin: false }, this.templates.length);
+    if (!sanitized) return null;
+    const idx = this.templates.findIndex((t) => t.id === sanitized.id);
+    if (idx >= 0) {
+      this.templates[idx] = sanitized;
+    } else {
+      this.templates.push(sanitized);
+    }
+    this._persistTemplates();
+    return sanitized;
+  }
+
+  deleteTemplate(id) {
+    const targetId = String(id || '').trim();
+    if (!targetId) return false;
+    const idx = this.templates.findIndex((t) => t.id === targetId);
+    if (idx < 0) return false;
+    this.templates.splice(idx, 1);
+    this._persistTemplates();
+    return true;
+  }
+
+  _readWorktreesDoc() {
+    const saved = readJsonSafe(this.worktreesPath, null);
+    return saved && saved.items && typeof saved.items === 'object' ? saved : { version: 1, items: {} };
+  }
+
+  saveWorktreeMeta(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const id = String(meta.id || meta.worktreeId || '').trim();
+    if (!id) throw new Error('saveWorktreeMeta requires meta.id');
+    const doc = this._readWorktreesDoc();
+    const record = { ...meta, id, updatedAt: new Date().toISOString() };
+    doc.items[id] = record;
+    atomicWriteJson(this.worktreesPath, doc);
+    return record;
+  }
+
+  getWorktreeMeta(id) {
+    const key = String(id || '').trim();
+    if (!key) return null;
+    const doc = this._readWorktreesDoc();
+    return doc.items[key] || null;
+  }
+
+  removeWorktreeMeta(id) {
+    const key = String(id || '').trim();
+    if (!key) return false;
+    const doc = this._readWorktreesDoc();
+    if (!Object.prototype.hasOwnProperty.call(doc.items, key)) return false;
+    delete doc.items[key];
+    atomicWriteJson(this.worktreesPath, doc);
+    return true;
+  }
+
+  listWorktreeMetas() {
+    const doc = this._readWorktreesDoc();
+    return Object.values(doc.items);
+  }
+
+  _readActiveTasksDoc() {
+    const saved = readJsonSafe(this.activeTasksPath, null);
+    return saved && saved.active && typeof saved.active === 'object' ? saved : { version: 1, active: {} };
+  }
+
+  markTaskActive(sessionId, info = {}) {
+    const key = String(sessionId || '').trim();
+    if (!key) return null;
+    const doc = this._readActiveTasksDoc();
+    const record = {
+      ...info,
+      sessionId: key,
+      status: info.status || 'running',
+      markedAt: new Date().toISOString(),
+    };
+    doc.active[key] = record;
+    atomicWriteJson(this.activeTasksPath, doc);
+    return record;
+  }
+
+  clearTaskActive(sessionId) {
+    const key = String(sessionId || '').trim();
+    if (!key) return false;
+    const doc = this._readActiveTasksDoc();
+    if (!Object.prototype.hasOwnProperty.call(doc.active, key)) return false;
+    delete doc.active[key];
+    atomicWriteJson(this.activeTasksPath, doc);
+    return true;
+  }
+
+  getCrashRecoveryCandidates() {
+    const doc = this._readActiveTasksDoc();
+    return Object.values(doc.active);
   }
 
   writeBridgeInfo(port) {

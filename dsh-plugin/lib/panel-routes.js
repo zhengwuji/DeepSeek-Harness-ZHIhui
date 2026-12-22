@@ -11,10 +11,12 @@ export const PANEL_ROUTES = Object.freeze({
   state: '/api/dsh-commander.state',
   meta: '/api/dsh-commander.meta',
   live: '/api/dsh-commander.live',
+  stream: '/api/dsh-commander.stream',
   config: '/api/dsh-commander.config',
   cancel: '/api/dsh-commander.cancel',
   deleteSession: '/api/dsh-commander.delete',
   deleteCompleted: '/api/dsh-commander.delete-completed',
+  bulkDelete: '/api/dsh-commander.bulk-delete',
   clear: '/api/dsh-commander.clear',
   changes: '/api/dsh-commander.changes',
   diff: '/api/dsh-commander.diff',
@@ -31,6 +33,12 @@ export const PANEL_ROUTES = Object.freeze({
   installClient: '/api/dsh-commander.install-client',
   testNotify: '/api/dsh-commander.test-notify',
   worktreeCleanup: '/api/dsh-commander.worktree-cleanup',
+  worktreeMerge: '/api/dsh-commander.worktree-merge',
+  queue: '/api/dsh-commander.queue',
+  templates: '/api/dsh-commander.templates',
+  recovery: '/api/dsh-commander.recovery',
+  exportReport: '/api/dsh-commander.export',
+  updateStatus: '/api/dsh-commander.update-status',
 });
 
 function jsonResponse(status, body) {
@@ -44,11 +52,13 @@ function jsonResponse(status, body) {
 }
 
 async function readBody(request) {
+  const text = await request.text();
+  const trimmed = text.trim();
+  if (!trimmed) return {};
   try {
-    const text = await request.text();
-    return text.trim() ? JSON.parse(text) : {};
+    return JSON.parse(trimmed);
   } catch {
-    return {};
+    throw Object.assign(new Error('Invalid JSON body'), { statusCode: 400 });
   }
 }
 
@@ -84,6 +94,10 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
       modelHealth: adapter.getModelHealth(),
       checkpoints: adapter.getCheckpointsStatus(),
       worktrees: adapter.listWorktrees(),
+      queue: adapter.getQueueStatus?.(),
+      crashRecovery: adapter.getCrashRecovery?.(),
+      updateStatus: adapter.getPluginUpdateStatus?.(),
+      templates: adapter.listTemplates?.(),
       tasks,
       stats: store.getStatsSummary(),
       concurrency: adapter.getConcurrencyStatus(),
@@ -159,6 +173,63 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
     },
   });
 
+  // Global real-time SSE stream for panel UI
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.stream,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async () => {
+      const encoder = new TextEncoder();
+      let unsubscribe = () => {};
+      let heartbeat = null;
+      let closed = false;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        try { unsubscribe(); } catch { /* ignore */ }
+      };
+      const stream = new ReadableStream({
+        start(controller) {
+          const push = (chunk) => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(chunk));
+            } catch {
+              cleanup();
+            }
+          };
+          push(`event: connected\ndata: ${JSON.stringify({ scope: 'global', time: new Date().toISOString() })}\n\n`);
+          unsubscribe = typeof adapter.subscribeGlobal === 'function'
+            ? adapter.subscribeGlobal((ev) => {
+              push(`event: ${ev?.type || 'activity'}\ndata: ${JSON.stringify(ev)}\n\n`);
+            })
+            : adapter.subscribeSessionEvents('*', (ev) => {
+              push(`event: ${ev?.type || 'activity'}\ndata: ${JSON.stringify(ev)}\n\n`);
+            }, { replay: 0 });
+          heartbeat = setInterval(() => {
+            push(': ping\n\n');
+          }, 15000);
+          heartbeat.unref?.();
+        },
+        cancel() {
+          cleanup();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        },
+      });
+    },
+  });
+
   register.call(connection.fetch, {
     path: PANEL_ROUTES.config,
     methods: ['POST'],
@@ -185,7 +256,7 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
     fetch: async (request) => {
       try {
         const body = await readBody(request);
-        const res = await adapter.dispatchTask({ wait: false, ...body });
+        const res = await adapter.dispatchTask({ ...body, wait: false });
         return jsonResponse(200, { ok: true, ...res });
       } catch (err) {
         return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -435,7 +506,10 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
     fetch: async (request) => {
       try {
         const body = await readBody(request);
-        const config = store.saveConfig({ workspaceProfiles: Array.isArray(body.profiles) ? body.profiles : [] });
+        if (!Array.isArray(body?.profiles)) {
+          return jsonResponse(400, { ok: false, error: 'profiles must be an array' });
+        }
+        const config = store.saveConfig({ workspaceProfiles: body.profiles });
         return jsonResponse(200, { ok: true, profiles: config.workspaceProfiles });
       } catch (err) {
         return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -454,6 +528,156 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
         return jsonResponse(200, { ok: true, ...res, worktrees: adapter.listWorktrees() });
       } catch (err) {
         return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.worktreeMerge,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = await readBody(request);
+        const res = adapter.mergeWorktree(body);
+        return jsonResponse(res?.ok === false ? 409 : 200, { ...res, worktrees: adapter.listWorktrees() });
+      } catch (err) {
+        return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.queue,
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        if ((request.method || 'GET').toUpperCase() === 'GET') {
+          return jsonResponse(200, { ok: true, ...adapter.getQueueStatus() });
+        }
+        const body = await readBody(request);
+        const action = String(body?.action || '').trim().toLowerCase();
+        if (action === 'pause') {
+          return jsonResponse(200, { ok: true, ...adapter.pauseQueue() });
+        }
+        if (action === 'resume') {
+          return jsonResponse(200, { ok: true, ...adapter.resumeQueue() });
+        }
+        if (action === 'priority') {
+          const res = adapter.setTaskPriority(body.sessionId, body.priority);
+          return jsonResponse(200, { ok: true, ...res });
+        }
+        return jsonResponse(400, { ok: false, error: 'Invalid queue action; expected pause, resume, or priority' });
+      } catch (err) {
+        return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.templates,
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        if ((request.method || 'GET').toUpperCase() === 'GET') {
+          return jsonResponse(200, { ok: true, templates: adapter.listTemplates() });
+        }
+        const body = await readBody(request);
+        const action = String(body?.action || 'upsert').trim().toLowerCase();
+        if (action === 'delete') {
+          const res = adapter.deleteTemplate(body.id);
+          return jsonResponse(200, { ok: true, ...res });
+        }
+        const tpl = body?.template && typeof body.template === 'object' ? body.template : body;
+        const res = adapter.upsertTemplate(tpl);
+        return jsonResponse(200, { ok: true, ...res });
+      } catch (err) {
+        return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.recovery,
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        if ((request.method || 'GET').toUpperCase() === 'GET') {
+          return jsonResponse(200, { ok: true, candidates: adapter.getCrashRecovery() });
+        }
+        const body = await readBody(request);
+        const action = String(body?.action || '').trim().toLowerCase();
+        if (action === 'dismiss') {
+          const res = adapter.dismissCrashRecovery(body.sessionId);
+          return jsonResponse(200, { ok: true, ...res });
+        }
+        if (action === 'resume') {
+          const res = await adapter.resumeCrashedTask(body.sessionId);
+          return jsonResponse(200, { ok: true, ...res });
+        }
+        return jsonResponse(400, { ok: false, error: 'Invalid recovery action; expected dismiss or resume' });
+      } catch (err) {
+        return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.exportReport,
+    methods: ['GET', 'POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        let format = 'json';
+        if ((request.method || 'GET').toUpperCase() === 'POST') {
+          const body = await readBody(request);
+          format = String(body?.format || 'json').toLowerCase();
+        } else {
+          const url = new URL(request.url || 'http://127.0.0.1/');
+          format = String(url.searchParams.get('format') || 'json').toLowerCase();
+        }
+        const report = adapter.exportStatsReport(format);
+        const isMd = format === 'markdown' || format === 'md';
+        return new Response(report, {
+          status: 200,
+          headers: {
+            'Content-Type': isMd ? 'text/markdown; charset=utf-8' : 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        });
+      } catch (err) {
+        return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.updateStatus,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async () => {
+      try {
+        return jsonResponse(200, { ok: true, ...adapter.getPluginUpdateStatus() });
+      } catch (err) {
+        return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.bulkDelete,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = await readBody(request);
+        const res = await adapter.bulkDeleteSessions(body?.sessionIds);
+        return jsonResponse(200, { ok: true, ...res });
+      } catch (err) {
+        return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     },
   });

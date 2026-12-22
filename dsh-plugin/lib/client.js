@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
 
     const React = require('react');
     const h = React.createElement;
-    const { useState, useEffect, useCallback, useRef } = React;
+    const { useState, useEffect, useCallback, useRef, useMemo } = React;
 
     const NS = 'dsh-commander';
     const PANEL_KEY = 'dsh-commander';
@@ -23,11 +23,13 @@ window.__ModuleLoader__.load({
       state: '/api/dsh-commander.state',
       meta: '/api/dsh-commander.meta',
       live: '/api/dsh-commander.live',
+      stream: '/api/dsh-commander.stream',
       config: '/api/dsh-commander.config',
       dispatch: '/api/dsh-commander.dispatch',
       cancel: '/api/dsh-commander.cancel',
       deleteSession: '/api/dsh-commander.delete',
       deleteCompleted: '/api/dsh-commander.delete-completed',
+      bulkDelete: '/api/dsh-commander.bulk-delete',
       clear: '/api/dsh-commander.clear',
       changes: '/api/dsh-commander.changes',
       diff: '/api/dsh-commander.diff',
@@ -41,6 +43,12 @@ window.__ModuleLoader__.load({
       gcCheckpoints: '/api/dsh-commander.gc-checkpoints',
       profiles: '/api/dsh-commander.profiles',
       worktreeCleanup: '/api/dsh-commander.worktree-cleanup',
+      worktreeMerge: '/api/dsh-commander.worktree-merge',
+      queue: '/api/dsh-commander.queue',
+      templates: '/api/dsh-commander.templates',
+      recovery: '/api/dsh-commander.recovery',
+      exportReport: '/api/dsh-commander.export',
+      updateStatus: '/api/dsh-commander.update-status',
       installClient: '/api/dsh-commander.install-client',
       testNotify: '/api/dsh-commander.test-notify',
     });
@@ -237,6 +245,49 @@ window.__ModuleLoader__.load({
   display: flex;
   gap: 8px;
 }
+.dc-card-info {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.07);
+}
+.dc-card-err {
+  border-color: rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.08);
+}
+.dc-banner-region { display: flex; flex-direction: column; gap: 10px; }
+.dc-badge-muted { background: rgba(128,128,128,0.12); color: var(--dsw-alias-label-secondary, #646a73); }
+.dc-select-sm, .dc-input-sm { padding: 4px 8px; font-size: 12px; border-radius: 6px; width: auto; }
+.dc-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(128,128,128,0.05);
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.16));
+}
+.dc-checkbox { width: 15px; height: 15px; cursor: pointer; accent-color: var(--dsw-alias-accent-primary, #2563eb); }
+.dc-chart { display: flex; flex-direction: column; gap: 8px; }
+.dc-chart-row { display: grid; grid-template-columns: minmax(110px, 210px) 1fr minmax(90px, auto); align-items: center; gap: 10px; font-size: 12px; }
+.dc-chart-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.dc-chart-track { height: 12px; border-radius: 999px; background: rgba(128,128,128,0.14); overflow: hidden; position: relative; }
+.dc-chart-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2563eb, #3b82f6); min-width: 2px; transition: width 0.2s ease; }
+.dc-chart-fill-alt { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #16a34a, #22c55e); min-width: 2px; transition: width 0.2s ease; }
+.dc-chart-val { text-align: right; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary, #646a73); white-space: nowrap; }
+.dc-conflict-list {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+.dc-conflict-file { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #dc2626; word-break: break-all; }
+.dc-charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
 `;
 
     function ensureStyles() {
@@ -336,12 +387,136 @@ window.__ModuleLoader__.load({
       return Math.max(min, Math.round(n));
     }
 
+    async function apiRequestOptional(url, options) {
+      try {
+        return await apiRequest(url, options);
+      } catch {
+        return null;
+      }
+    }
+
+    function formatCost(val) {
+      if (val === null || val === undefined || !Number.isFinite(Number(val))) return 'N/A';
+      return `$${Number(val).toFixed(4)}`;
+    }
+
+    function formatDateTime(iso) {
+      if (!iso) return '';
+      try { return new Date(iso).toLocaleString(); } catch { return String(iso); }
+    }
+
+    function basenamePath(p) {
+      if (!p) return '';
+      const norm = String(p).replace(/[\\/]+$/, '');
+      const idx = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
+      return idx >= 0 ? norm.slice(idx + 1) : norm;
+    }
+
+    function getTaskProject(task) {
+      if (task?.appliedProfile?.name) return task.appliedProfile.name;
+      if (task?.project) return task.project;
+      if (task?.cwd) return basenamePath(task.cwd) || task.cwd;
+      return '默认/未分组';
+    }
+
+    function normalizeRecoveryList(payload) {
+      if (!payload) return [];
+      if (Array.isArray(payload)) return payload;
+      if (Array.isArray(payload.candidates)) return payload.candidates;
+      if (Array.isArray(payload.items)) return payload.items;
+      if (Array.isArray(payload.sessions)) return payload.sessions;
+      return [];
+    }
+
+    function normalizeTemplatesList(payload) {
+      if (!payload) return [];
+      if (Array.isArray(payload)) return payload;
+      if (Array.isArray(payload.templates)) return payload.templates;
+      if (Array.isArray(payload.items)) return payload.items;
+      return [];
+    }
+
+    function normalizeQueueState(payload, fallbackConcurrency) {
+      const fb = fallbackConcurrency || {};
+      const src = payload?.queue || payload || {};
+      const active = src.active ?? src.activeTasks ?? fb.activeTasks ?? 0;
+      const queued = src.queued ?? src.queuedTasks ?? fb.queuedTasks ?? 0;
+      const maxConcurrent = src.maxConcurrent ?? src.maxConcurrentTasks ?? fb.maxConcurrentTasks ?? 3;
+      return {
+        paused: Boolean(src.paused),
+        active: Number(active) || 0,
+        queued: Number(queued) || 0,
+        maxConcurrent: Number(maxConcurrent) || 3,
+      };
+    }
+
+    function circuitStateMeta(item) {
+      const st = item?.state || (item?.coolingDown ? 'open' : 'closed');
+      if (st === 'open') return { state: 'open', label: '冷却', cls: 'dc-badge dc-badge-err' };
+      if (st === 'half-open') return { state: 'half-open', label: '探测中', cls: 'dc-badge dc-badge-warn' };
+      return { state: 'closed', label: '正常', cls: 'dc-badge dc-badge-ok' };
+    }
+
+    function triggerBlobDownload(content, filename, mimeType) {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function renderBarChart(opts) {
+      const { title, rows, metric, metricOptions, onMetricChange, emptyText, valueFormatter, subFormatter, altColor } = opts;
+      const maxVal = Math.max(0.0001, ...rows.map((r) => Number(r.value) || 0));
+      return h('div', { className: 'dc-card' },
+        h('div', { className: 'dc-card-title' },
+          h('span', null, title),
+          metricOptions && metricOptions.length > 0 ? h('div', { className: 'dc-row' },
+            metricOptions.map((mo) => h('button', {
+              key: mo.id,
+              className: metric === mo.id ? 'dc-btn dc-btn-sm dc-btn-primary' : 'dc-btn dc-btn-sm',
+              'aria-pressed': metric === mo.id,
+              onClick: () => onMetricChange(mo.id),
+            }, mo.label)),
+          ) : null,
+        ),
+        rows.length === 0
+          ? h('div', { className: 'dc-sub' }, emptyText)
+          : h('div', { className: 'dc-chart', role: 'list', 'aria-label': title },
+            rows.map((row) => {
+              const rawVal = Math.max(0, Number(row.value) || 0);
+              const pct = rawVal > 0 ? Math.max(2, Math.min(100, (rawVal / maxVal) * 100)) : 0;
+              return h('div', { key: row.key, className: 'dc-chart-row', role: 'listitem' },
+                h('span', { className: 'dc-chart-label', title: row.label }, row.label),
+                h('div', { className: 'dc-chart-track', title: `${row.label}: ${valueFormatter(row)}` },
+                  h('div', {
+                    className: altColor ? 'dc-chart-fill-alt' : 'dc-chart-fill',
+                    style: { width: `${pct}%` },
+                  }),
+                ),
+                h('span', { className: 'dc-chart-val' },
+                  valueFormatter(row),
+                  subFormatter ? h('span', { style: { opacity: 0.72, marginLeft: 5, fontSize: 11 } }, subFormatter(row)) : null,
+                ),
+              );
+            }),
+          ),
+      );
+    }
+
     function CommanderPanel({ compact }) {
       const [state, setState] = useState(null);
       const [loading, setLoading] = useState(true);
       const [saving, setSaving] = useState(false);
       const [activeTab, setActiveTab] = useState('overview');
       const [taskFilter, setTaskFilter] = useState('all');
+      const [taskSearch, setTaskSearch] = useState('');
+      const [projectFilter, setProjectFilter] = useState('');
+      const [selectedTaskIds, setSelectedTaskIds] = useState({});
       const [toast, setToast] = useState(null);
       const [draft, setDraft] = useState(null);
       const [numInputs, setNumInputs] = useState(null);
@@ -355,10 +530,33 @@ window.__ModuleLoader__.load({
       const [quickPrompt, setQuickPrompt] = useState('');
       const [quickCwd, setQuickCwd] = useState('');
       const [quickVerify, setQuickVerify] = useState('');
+      const [quickTemplateId, setQuickTemplateId] = useState('');
+      const [quickPriority, setQuickPriority] = useState('0');
       const [dispatching, setDispatching] = useState(false);
       const [newProfile, setNewProfile] = useState({ name: '', matchCwd: '', workspaceId: '', verifyCommand: '', maxTaskTokens: '' });
       const [newPrice, setNewPrice] = useState({ modelKey: '', inputPerM: '', outputPerM: '' });
+      const [sseStatus, setSseStatus] = useState('connecting');
+      const [queueInfo, setQueueInfo] = useState(null);
+      const [templates, setTemplates] = useState([]);
+      const [recoveryItems, setRecoveryItems] = useState([]);
+      const [updateStatus, setUpdateStatus] = useState(null);
+      const [worktreeResults, setWorktreeResults] = useState({});
+      const [worktreeBusy, setWorktreeBusy] = useState({});
+      const [modelChartMetric, setModelChartMetric] = useState('tokens');
+      const [projectChartMetric, setProjectChartMetric] = useState('tokens');
+      const [healthTick, setHealthTick] = useState(0);
+      const [healthFetchedAt, setHealthFetchedAt] = useState(Date.now());
+      const [editingTemplateId, setEditingTemplateId] = useState('');
+      const [templateDraft, setTemplateDraft] = useState({
+        name: '',
+        description: '',
+        promptPrefix: '',
+        role: '',
+        verifyCommand: '',
+        priority: '0',
+      });
       const dirtyRef = useRef(false);
+      const sseRefreshTimerRef = useRef(null);
 
       const showToast = useCallback((text, isError = false) => {
         setToast({ text, isError });
@@ -413,26 +611,49 @@ window.__ModuleLoader__.load({
         });
       }, []);
 
+      const loadOptionalWave2 = useCallback(async () => {
+        const [qRes, tRes, rRes, uRes] = await Promise.all([
+          apiRequestOptional(ROUTES.queue),
+          apiRequestOptional(ROUTES.templates),
+          apiRequestOptional(ROUTES.recovery),
+          apiRequestOptional(ROUTES.updateStatus),
+        ]);
+        if (qRes) setQueueInfo(qRes);
+        if (tRes) setTemplates(normalizeTemplatesList(tRes));
+        if (rRes) setRecoveryItems(normalizeRecoveryList(rRes));
+        if (uRes) setUpdateStatus(uRes.updateStatus || uRes);
+      }, []);
+
       const loadFullState = useCallback(async (forceSyncDraft = false) => {
         try {
           const data = await apiRequest(ROUTES.state);
           setState(data);
+          setHealthFetchedAt(Date.now());
+          if (data.queue) setQueueInfo(data.queue);
+          if (data.templates) setTemplates(normalizeTemplatesList(data.templates));
+          if (data.crashRecovery) setRecoveryItems(normalizeRecoveryList(data.crashRecovery));
+          if (data.updateStatus) setUpdateStatus(data.updateStatus);
           if (forceSyncDraft || !dirtyRef.current) {
             syncDraftFromConfig(data.config);
             dirtyRef.current = false;
           }
+          void loadOptionalWave2();
         } catch (err) {
           showToast(`读取状态失败：${err.message}`, true);
         } finally {
           setLoading(false);
         }
-      }, [showToast, syncDraftFromConfig]);
+      }, [showToast, syncDraftFromConfig, loadOptionalWave2]);
 
       const loadLiveState = useCallback(async () => {
         if (typeof document !== 'undefined' && document.hidden) return;
         try {
           const live = await apiRequest(ROUTES.live);
           setState((prev) => (prev ? { ...prev, ...live } : live));
+          if (live.modelHealth) setHealthFetchedAt(Date.now());
+          if (live.queue) setQueueInfo(live.queue);
+          if (live.crashRecovery) setRecoveryItems(normalizeRecoveryList(live.crashRecovery));
+          if (live.updateStatus) setUpdateStatus(live.updateStatus);
           if (!dirtyRef.current && live.config) {
             syncDraftFromConfig(live.config);
           }
@@ -445,24 +666,132 @@ window.__ModuleLoader__.load({
         try {
           const meta = await apiRequest(ROUTES.meta);
           setState((prev) => (prev ? { ...prev, ...meta } : meta));
+          void loadOptionalWave2();
           showToast('已刷新模型目录与外部客户端状态');
         } catch (err) {
           showToast(`刷新元数据失败：${err.message}`, true);
         }
-      }, [showToast]);
+      }, [showToast, loadOptionalWave2]);
 
       useEffect(() => {
         void loadFullState(true);
-        const timer = setInterval(() => { void loadLiveState(); }, 4000);
+        let disposed = false;
+        let es = null;
+        let pollTimer = null;
+        let reconnectTimer = null;
+
+        const scheduleLiveRefresh = () => {
+          if (sseRefreshTimerRef.current) return;
+          sseRefreshTimerRef.current = setTimeout(() => {
+            sseRefreshTimerRef.current = null;
+            if (!disposed) void loadLiveState();
+          }, 220);
+        };
+
+        const startPolling = () => {
+          if (pollTimer || disposed) return;
+          pollTimer = setInterval(() => {
+            if (!disposed) void loadLiveState();
+          }, 5000);
+        };
+
+        const stopPolling = () => {
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        };
+
+        const handleSsePayload = (ev) => {
+          if (!ev || !ev.data) {
+            scheduleLiveRefresh();
+            return;
+          }
+          try {
+            const payload = JSON.parse(ev.data);
+            if (payload && typeof payload === 'object') {
+              if (payload.tasks || payload.concurrency || payload.modelHealth || payload.stats || payload.worktrees || payload.checkpoints) {
+                setState((prev) => (prev ? { ...prev, ...payload } : payload));
+                if (payload.modelHealth) setHealthFetchedAt(Date.now());
+              }
+              if (payload.queue) setQueueInfo(payload.queue);
+              if (payload.crashRecovery) setRecoveryItems(normalizeRecoveryList(payload.crashRecovery));
+              if (payload.updateStatus) setUpdateStatus(payload.updateStatus);
+              if (payload.templates) setTemplates(normalizeTemplatesList(payload.templates));
+              if (payload.type === 'ping' || payload.type === 'heartbeat') return;
+              if (!payload.tasks) scheduleLiveRefresh();
+              return;
+            }
+          } catch {
+            // non-JSON SSE message triggers refresh
+          }
+          scheduleLiveRefresh();
+        };
+
+        const connectSse = () => {
+          if (disposed || typeof EventSource === 'undefined') {
+            setSseStatus('fallback');
+            startPolling();
+            return;
+          }
+          try {
+            es = new EventSource(ROUTES.stream);
+            es.onopen = () => {
+              if (disposed) return;
+              setSseStatus('connected');
+              stopPolling();
+            };
+            es.onmessage = handleSsePayload;
+            ['state', 'live', 'task', 'queue', 'update', 'recovery'].forEach((evtName) => {
+              es.addEventListener(evtName, handleSsePayload);
+            });
+            es.onerror = () => {
+              if (disposed) return;
+              setSseStatus('fallback');
+              try { es.close(); } catch { /* ignore */ }
+              es = null;
+              startPolling();
+              if (!reconnectTimer) {
+                reconnectTimer = setTimeout(() => {
+                  reconnectTimer = null;
+                  if (!disposed) connectSse();
+                }, 15000);
+              }
+            };
+          } catch {
+            setSseStatus('fallback');
+            startPolling();
+          }
+        };
+
+        connectSse();
+
         const onVis = () => {
           if (!document.hidden) void loadLiveState();
         };
         document.addEventListener('visibilitychange', onVis);
         return () => {
-          clearInterval(timer);
+          disposed = true;
+          stopPolling();
+          if (reconnectTimer) clearTimeout(reconnectTimer);
+          if (sseRefreshTimerRef.current) {
+            clearTimeout(sseRefreshTimerRef.current);
+            sseRefreshTimerRef.current = null;
+          }
+          if (es) {
+            try { es.close(); } catch { /* ignore */ }
+          }
           document.removeEventListener('visibilitychange', onVis);
         };
       }, [loadFullState, loadLiveState]);
+
+      // Live countdown tick while any model circuit-breaker is open
+      useEffect(() => {
+        const hasOpen = (state?.modelHealth?.items || []).some((x) => (x.state || (x.coolingDown ? 'open' : 'closed')) === 'open' && (x.remainingSec || 0) > 0);
+        if (!hasOpen) return () => {};
+        const id = setInterval(() => setHealthTick((n) => n + 1), 1000);
+        return () => clearInterval(id);
+      }, [state?.modelHealth]);
 
       // Refresh expanded logs only while the Tasks tab is active
       useEffect(() => {
@@ -546,11 +875,16 @@ window.__ModuleLoader__.load({
       };
 
       const handleQuickDispatch = async (promptOverride = '') => {
-        const prompt = (promptOverride || quickPrompt).trim();
-        if (!prompt) {
+        const rawPrompt = (promptOverride || quickPrompt).trim();
+        if (!rawPrompt) {
           showToast('请先输入测试派单内容', true);
           return;
         }
+        const tpl = quickTemplateId ? templates.find((t) => t.id === quickTemplateId) : null;
+        const prefix = tpl?.promptPrefix && !promptOverride ? String(tpl.promptPrefix).trim() : '';
+        const prompt = prefix ? `${prefix}\n\n${rawPrompt}` : rawPrompt;
+        const verifyCmd = quickVerify.trim() || (tpl?.verifyCommand || '').trim();
+        const priorityVal = Number(quickPriority);
         setDispatching(true);
         try {
           const res = await apiRequest(ROUTES.dispatch, {
@@ -558,7 +892,10 @@ window.__ModuleLoader__.load({
             body: JSON.stringify({
               prompt,
               ...(quickCwd.trim() ? { cwd: quickCwd.trim() } : {}),
-              ...(quickVerify.trim() ? { verifyCommand: quickVerify.trim() } : {}),
+              ...(verifyCmd ? { verifyCommand: verifyCmd } : {}),
+              ...(tpl?.role ? { role: tpl.role } : {}),
+              ...(tpl?.id ? { templateId: tpl.id } : {}),
+              ...(Number.isFinite(priorityVal) && priorityVal !== 0 ? { priority: priorityVal } : {}),
               wait: false,
             }),
           });
@@ -750,56 +1087,438 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const handleExportReport = async (format) => {
+        try {
+          const url = `${ROUTES.exportReport}?format=${encodeURIComponent(format)}`;
+          const res = await fetch(url);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          const dateTag = state?.stats?.todayDate || new Date().toISOString().slice(0, 10);
+          if (format === 'markdown') {
+            let md = text;
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed && typeof parsed.content === 'string') md = parsed.content;
+              else if (parsed && typeof parsed.markdown === 'string') md = parsed.markdown;
+              else if (parsed && typeof parsed.report === 'string') md = parsed.report;
+            } catch { /* raw markdown text */ }
+            triggerBlobDownload(md, `dsh-commander-report-${dateTag}.md`, 'text/markdown;charset=utf-8');
+          } else {
+            triggerBlobDownload(text, `dsh-commander-report-${dateTag}.json`, 'application/json;charset=utf-8');
+          }
+          showToast(`已导出 ${format === 'markdown' ? 'Markdown' : 'JSON'} 报告`);
+        } catch (err) {
+          showToast(`导出报告失败：${err.message}`, true);
+        }
+      };
+
+      const handleQueueTogglePause = async (currentlyPaused) => {
+        const action = currentlyPaused ? 'resume' : 'pause';
+        try {
+          const res = await apiRequest(ROUTES.queue, { method: 'POST', body: JSON.stringify({ action }) });
+          setQueueInfo(res.queue || res);
+          showToast(action === 'pause' ? '已暂停全局派单队列' : '已恢复全局派单队列');
+          void loadLiveState();
+        } catch (err) {
+          showToast(`队列操作失败：${err.message}`, true);
+        }
+      };
+
+      const handleTaskPriority = async (sessionId, priority) => {
+        try {
+          const res = await apiRequest(ROUTES.queue, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'priority', sessionId, priority: Number(priority) || 0 }),
+          });
+          if (res.queue) setQueueInfo(res.queue);
+          showToast(`已调整任务优先级为 ${Number(priority) > 0 ? '高 (+5)' : (Number(priority) < 0 ? '低 (-5)' : '默认 (0)')}`);
+          void loadLiveState();
+        } catch (err) {
+          showToast(`调整优先级失败：${err.message}`, true);
+        }
+      };
+
+      const handleBulkDeleteSelected = async () => {
+        const ids = Object.keys(selectedTaskIds).filter((id) => selectedTaskIds[id]);
+        if (ids.length === 0) return;
+        if (!window.confirm(`确认批量彻底删除选中的 ${ids.length} 个会话及对应检查点快照？`)) return;
+        try {
+          const res = await apiRequest(ROUTES.bulkDelete, {
+            method: 'POST',
+            body: JSON.stringify({ sessionIds: ids }),
+          });
+          setSelectedTaskIds({});
+          const deleted = res.deletedCount ?? res.deleted?.length ?? ids.length;
+          const skipped = res.skippedCount ?? res.skipped?.length ?? 0;
+          showToast(`已批量删除 ${deleted} 个会话${skipped ? `（跳过 ${skipped} 个）` : ''}`);
+          void loadLiveState();
+        } catch (err) {
+          showToast(`批量删除失败：${err.message}`, true);
+        }
+      };
+
+      const handleWorktreeMerge = async (wt, opts) => {
+        const { dryRun = false, cleanup = false, deleteBranch = false } = opts || {};
+        if (!dryRun) {
+          const msg = cleanup
+            ? `确认将 Worktree「${wt.branchName || wt.id}」合并到目标分支并清理目录及分支？${wt.dirtyCount > 0 ? `\n（存在 ${wt.dirtyCount} 个未提交改动，将自动提交后合并）` : ''}`
+            : `确认将 Worktree「${wt.branchName || wt.id}」合并到目标分支？${wt.dirtyCount > 0 ? `\n（存在 ${wt.dirtyCount} 个未提交改动，将自动提交后合并）` : ''}`;
+          if (!window.confirm(msg)) return;
+        }
+        setWorktreeBusy((p) => ({ ...p, [wt.id]: true }));
+        try {
+          const res = await apiRequest(ROUTES.worktreeMerge, {
+            method: 'POST',
+            body: JSON.stringify({
+              id: wt.id,
+              dryRun,
+              autoCommit: !dryRun && (wt.dirtyCount || 0) > 0,
+              cleanup,
+              deleteBranch,
+            }),
+          });
+          setWorktreeResults((p) => ({ ...p, [wt.id]: res }));
+          if (res.worktrees) {
+            setState((p) => (p ? { ...p, worktrees: res.worktrees } : p));
+          } else if (!dryRun && cleanup) {
+            void loadLiveState();
+          }
+          if (dryRun) {
+            showToast(res.hasConflicts
+              ? `预演检测到 ${res.conflictFiles?.length || 0} 个冲突文件`
+              : `预演通过：领先 ${res.commitsAhead ?? 0} 个提交，无冲突`, Boolean(res.hasConflicts));
+          } else {
+            showToast(cleanup ? `已合并并清理 Worktree ${wt.branchName || wt.id}` : `已合并 Worktree ${wt.branchName || wt.id}`);
+          }
+        } catch (err) {
+          setWorktreeResults((p) => ({ ...p, [wt.id]: { ok: false, message: err.message } }));
+          showToast(`${dryRun ? '预演合并' : '合并'}失败：${err.message}`, true);
+        } finally {
+          setWorktreeBusy((p) => ({ ...p, [wt.id]: false }));
+        }
+      };
+
+      const handleWorktreeCleanup = async (wt) => {
+        if (!window.confirm(`确认清理 Worktree「${wt.branchName || wt.id}」及其分支？`)) return;
+        setWorktreeBusy((p) => ({ ...p, [wt.id]: true }));
+        try {
+          const res = await apiRequest(ROUTES.worktreeCleanup, {
+            method: 'POST',
+            body: JSON.stringify({ id: wt.id, deleteBranch: true }),
+          });
+          setState((p) => (p ? { ...p, worktrees: res.worktrees } : p));
+          setWorktreeResults((p) => {
+            const next = { ...p };
+            delete next[wt.id];
+            return next;
+          });
+          showToast(`已清理 Worktree ${wt.id}`);
+        } catch (err) {
+          showToast(`清理失败：${err.message}`, true);
+        } finally {
+          setWorktreeBusy((p) => ({ ...p, [wt.id]: false }));
+        }
+      };
+
+      const handleRecoveryAction = async (action, sessionId) => {
+        try {
+          const res = await apiRequest(ROUTES.recovery, {
+            method: 'POST',
+            body: JSON.stringify({ action, sessionId }),
+          });
+          if (res.candidates || res.items || res.sessions) {
+            setRecoveryItems(normalizeRecoveryList(res));
+          } else {
+            setRecoveryItems((prev) => prev.filter((item) => item.sessionId !== sessionId));
+          }
+          showToast(action === 'resume' ? `已发起续跑任务 ${sessionId}` : `已忽略崩溃恢复提示 ${sessionId}`);
+          if (action === 'resume') {
+            setActiveTab('tasks');
+            void loadLiveState();
+          }
+        } catch (err) {
+          showToast(`${action === 'resume' ? '续跑' : '忽略'}失败：${err.message}`, true);
+        }
+      };
+
+      const resetTemplateForm = () => {
+        setEditingTemplateId('');
+        setTemplateDraft({ name: '', description: '', promptPrefix: '', role: '', verifyCommand: '', priority: '0' });
+      };
+
+      const handleSaveTemplate = async () => {
+        const name = templateDraft.name.trim();
+        if (!name) {
+          showToast('请填写模板名称', true);
+          return;
+        }
+        const tplPayload = {
+          name,
+          description: templateDraft.description.trim(),
+          promptPrefix: templateDraft.promptPrefix,
+          role: templateDraft.role,
+          verifyCommand: templateDraft.verifyCommand.trim(),
+          priority: Number(templateDraft.priority) || 0,
+        };
+        try {
+          const res = await apiRequest(ROUTES.templates, {
+            method: 'POST',
+            body: JSON.stringify({
+              action: 'upsert',
+              ...(editingTemplateId ? { id: editingTemplateId } : {}),
+              template: tplPayload,
+            }),
+          });
+          if (res.templates || res.items) {
+            setTemplates(normalizeTemplatesList(res));
+          } else {
+            const refreshed = await apiRequestOptional(ROUTES.templates);
+            if (refreshed) setTemplates(normalizeTemplatesList(refreshed));
+          }
+          showToast(editingTemplateId ? `已更新模板「${name}」` : `已创建模板「${name}」`);
+          resetTemplateForm();
+        } catch (err) {
+          showToast(`保存模板失败：${err.message}`, true);
+        }
+      };
+
+      const handleDeleteTemplate = async (tpl) => {
+        if (!window.confirm(`确认删除自定义模板「${tpl.name || tpl.id}」？`)) return;
+        try {
+          const res = await apiRequest(ROUTES.templates, {
+            method: 'POST',
+            body: JSON.stringify({ action: 'delete', id: tpl.id }),
+          });
+          if (res.templates || res.items) {
+            setTemplates(normalizeTemplatesList(res));
+          } else {
+            setTemplates((prev) => prev.filter((x) => x.id !== tpl.id));
+          }
+          if (editingTemplateId === tpl.id) resetTemplateForm();
+          if (quickTemplateId === tpl.id) setQuickTemplateId('');
+          showToast(`已删除模板「${tpl.name || tpl.id}」`);
+        } catch (err) {
+          showToast(`删除模板失败：${err.message}`, true);
+        }
+      };
+
+      const flatModels = useMemo(() => {
+        const groupsList = state?.catalog?.groups || [];
+        const out = [];
+        for (const g of groupsList) {
+          for (const m of (g.models || [])) {
+            out.push({
+              provider: g.id,
+              providerLabel: g.label || g.id,
+              model: m.id,
+              modelLabel: m.label || m.id,
+              supportsImage: m.supportsImage,
+              reasoningEfforts: m.reasoningEfforts || [],
+              defaultEffort: m.defaultEffort || '',
+            });
+          }
+        }
+        return out;
+      }, [state?.catalog?.groups]);
+
+      const filteredModels = useMemo(() => {
+        const q = modelSearch.trim().toLowerCase();
+        return flatModels.filter((item) => {
+          if (providerFilter && item.provider !== providerFilter) return false;
+          if (!q) return true;
+          return item.provider.toLowerCase().includes(q)
+            || item.providerLabel.toLowerCase().includes(q)
+            || item.model.toLowerCase().includes(q)
+            || item.modelLabel.toLowerCase().includes(q);
+        });
+      }, [flatModels, modelSearch, providerFilter]);
+
+      const currentModelMeta = useMemo(() => (
+        flatModels.find((m) => m.provider === draft?.provider && m.model === draft?.model) || null
+      ), [flatModels, draft?.provider, draft?.model]);
+
+      const tasks = state?.tasks || [];
+
+      const pendingApprovals = useMemo(() => tasks.filter((t) => t.status === 'input-required'), [tasks]);
+      const runningCount = useMemo(() => tasks.filter((t) => t.status === 'running').length, [tasks]);
+      const completedDeletableCount = useMemo(
+        () => tasks.filter((t) => !['running', 'input-required', 'queued'].includes(t.status)).length,
+        [tasks],
+      );
+
+      const projectOptions = useMemo(() => {
+        const set = new Set();
+        for (const t of tasks) {
+          const proj = getTaskProject(t);
+          if (proj) set.add(proj);
+        }
+        return [...set].sort();
+      }, [tasks]);
+
+      const filteredTasks = useMemo(() => {
+        const q = taskSearch.trim().toLowerCase();
+        return tasks.filter((t) => {
+          if (taskFilter === 'running' && t.status !== 'running') return false;
+          if (taskFilter === 'input-required' && t.status !== 'input-required') return false;
+          if (taskFilter === 'idle' && !['idle', 'completed', 'done'].includes(t.status)) return false;
+          if (taskFilter === 'error' && !(t.status === 'error' || t.isStalled || (t.verifyResult && !t.verifyResult.passed))) return false;
+          if (taskFilter === 'budget-tripped' && !(t.status === 'budget-tripped' || t.budgetTripped)) return false;
+          if (projectFilter && getTaskProject(t) !== projectFilter) return false;
+          if (q) {
+            const hay = `${t.title || ''} ${t.cwd || ''} ${t.sessionId || ''} ${getTaskProject(t)}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        });
+      }, [tasks, taskFilter, taskSearch, projectFilter]);
+
+      const modelChartRows = useMemo(() => {
+        const raw = state?.stats?.byModel || [];
+        return raw.map((item) => {
+          const totalTokens = (Number(item.inputTokens) || 0) + (Number(item.outputTokens) || 0);
+          const cost = item.estimatedCost === null || item.estimatedCost === undefined ? 0 : Number(item.estimatedCost) || 0;
+          const calls = Number(item.dispatches) || 0;
+          const value = modelChartMetric === 'cost' ? cost : (modelChartMetric === 'calls' ? calls : totalTokens);
+          return {
+            key: item.model || String(Math.random()),
+            label: item.model || 'unknown',
+            value,
+            totalTokens,
+            cost: item.estimatedCost,
+            costEstimated: Boolean(item.costEstimated),
+            calls,
+            succeeded: item.succeeded,
+            failed: item.failed,
+          };
+        }).sort((a, b) => b.value - a.value).slice(0, 8);
+      }, [state?.stats?.byModel, modelChartMetric]);
+
+      const projectChartRows = useMemo(() => {
+        const raw = state?.stats?.byProject || [];
+        return raw.map((item) => {
+          const totalTokens = (Number(item.inputTokens) || 0) + (Number(item.outputTokens) || 0);
+          const dispatches = Number(item.dispatches) || 0;
+          const value = projectChartMetric === 'tasks' ? dispatches : totalTokens;
+          return {
+            key: item.project || String(Math.random()),
+            label: item.project || '默认',
+            value,
+            totalTokens,
+            dispatches,
+            succeeded: Number(item.succeeded) || 0,
+            failed: Number(item.failed) || 0,
+          };
+        }).sort((a, b) => b.value - a.value).slice(0, 8);
+      }, [state?.stats?.byProject, projectChartMetric]);
+
+      const healthItemsLive = useMemo(() => {
+        const items = state?.modelHealth?.items || [];
+        const elapsedSec = Math.max(0, Math.floor((Date.now() - healthFetchedAt) / 1000));
+        return items.map((item) => {
+          const meta = circuitStateMeta(item);
+          if (meta.state === 'open') {
+            const rem = Math.max(0, (Number(item.remainingSec) || 0) - elapsedSec);
+            return {
+              ...item,
+              _cbState: rem > 0 ? 'open' : 'half-open',
+              _remainingSec: rem,
+            };
+          }
+          return {
+            ...item,
+            _cbState: meta.state,
+            _remainingSec: Number(item.remainingSec) || 0,
+          };
+        });
+      }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
+
       if (loading || !state || !draft || !numInputs) {
         return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v2.4.0...');
       }
 
       const groups = state.catalog?.groups || [];
-      const flatModels = [];
-      for (const g of groups) {
-        for (const m of (g.models || [])) {
-          flatModels.push({
-            provider: g.id,
-            providerLabel: g.label || g.id,
-            model: m.id,
-            modelLabel: m.label || m.id,
-            supportsImage: m.supportsImage,
-            reasoningEfforts: m.reasoningEfforts || [],
-            defaultEffort: m.defaultEffort || '',
-          });
-        }
-      }
-      const q = modelSearch.trim().toLowerCase();
-      const filteredModels = flatModels.filter((item) => {
-        if (providerFilter && item.provider !== providerFilter) return false;
-        if (!q) return true;
-        return item.provider.toLowerCase().includes(q)
-          || item.providerLabel.toLowerCase().includes(q)
-          || item.model.toLowerCase().includes(q)
-          || item.modelLabel.toLowerCase().includes(q);
-      });
-
-      const currentModelMeta = flatModels.find((m) => m.provider === draft.provider && m.model === draft.model);
       const effortOptions = currentModelMeta?.reasoningEfforts || [];
-      const tasks = state.tasks || [];
-      const pendingApprovals = tasks.filter((t) => t.status === 'input-required');
-      const runningCount = tasks.filter((t) => t.status === 'running').length;
-      const completedDeletableCount = tasks.filter((t) => !['running', 'input-required', 'queued'].includes(t.status)).length;
       const statsToday = state.stats?.today || {};
       const stats7 = state.stats?.last7Days || {};
       const health = state.modelHealth || { coolingCount: 0, items: [] };
+      const coolingLiveCount = healthItemsLive.filter((x) => x._cbState === 'open').length;
+      const halfOpenLiveCount = healthItemsLive.filter((x) => x._cbState === 'half-open').length;
       const checkpoints = state.checkpoints || { count: 0, totalMb: 0, maxCount: 20, maxTotalMb: 200 };
       const worktrees = state.worktrees || [];
+      const queueState = normalizeQueueState(queueInfo, state.concurrency);
+      const activeUpdate = updateStatus || state.updateStatus || null;
+      const activeRecovery = recoveryItems.length > 0 ? recoveryItems : normalizeRecoveryList(state.crashRecovery);
 
       const rawPresets = state.permissionPresets?.presets || [];
       const hasFullAccessPreset = rawPresets.some((p) => p.id === 'full-access');
 
-      const filteredTasks = tasks.filter((t) => {
-        if (taskFilter === 'running') return t.status === 'running';
-        if (taskFilter === 'approval') return t.status === 'input-required';
-        if (taskFilter === 'attention') return t.isStalled || t.stoppedEarly || t.budgetTripped || t.status === 'error' || (t.verifyResult && !t.verifyResult.passed);
-        return true;
-      });
+      const filteredTaskIds = filteredTasks.map((t) => t.sessionId);
+      const selectedCount = filteredTaskIds.filter((id) => selectedTaskIds[id]).length;
+      const allFilteredSelected = filteredTaskIds.length > 0 && selectedCount === filteredTaskIds.length;
+      const totalSelectedCount = Object.keys(selectedTaskIds).filter((id) => selectedTaskIds[id]).length;
+
+      const renderWorktreeList = () => h('div', { className: 'dc-list' },
+        worktrees.map((wt) => {
+          const wtRes = worktreeResults[wt.id];
+          const busy = Boolean(worktreeBusy[wt.id]);
+          const conflicts = Array.isArray(wtRes?.conflictFiles) ? wtRes.conflictFiles : [];
+          return h('div', { key: wt.id, className: 'dc-item' },
+            h('div', { className: 'dc-item-top' },
+              h('div', { className: 'dc-row' },
+                h('span', { className: 'dc-item-title' }, wt.branchName || wt.id),
+                h('span', { className: (wt.dirtyCount || 0) > 0 ? 'dc-badge dc-badge-warn' : 'dc-badge dc-badge-ok' },
+                  (wt.dirtyCount || 0) > 0 ? `未提交 ${wt.dirtyCount}` : '工作区干净'),
+                h('span', { className: wt.hasMeta ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
+                  wt.hasMeta ? '有元数据' : '无元数据'),
+              ),
+              h('div', { className: 'dc-row' },
+                h('button', {
+                  className: 'dc-btn dc-btn-sm',
+                  disabled: busy,
+                  'aria-label': `预演合并 Worktree ${wt.branchName || wt.id}`,
+                  onClick: () => void handleWorktreeMerge(wt, { dryRun: true }),
+                }, '预演合并'),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm dc-btn-primary',
+                  disabled: busy,
+                  'aria-label': `合并 Worktree ${wt.branchName || wt.id}`,
+                  onClick: () => void handleWorktreeMerge(wt, { dryRun: false, cleanup: false, deleteBranch: false }),
+                }, '合并'),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm dc-btn-ok',
+                  disabled: busy,
+                  'aria-label': `合并并清理 Worktree ${wt.branchName || wt.id}`,
+                  onClick: () => void handleWorktreeMerge(wt, { dryRun: false, cleanup: true, deleteBranch: true }),
+                }, '合并并清理'),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm dc-btn-danger',
+                  disabled: busy,
+                  'aria-label': `清理 Worktree ${wt.branchName || wt.id}`,
+                  onClick: () => void handleWorktreeCleanup(wt),
+                }, '清理'),
+              ),
+            ),
+            h('div', { className: 'dc-meta' },
+              h('span', null, `ID：${wt.id}`),
+              h('span', { style: { wordBreak: 'break-all' } }, `路径：${wt.worktreeRoot}`),
+            ),
+            wtRes ? h(React.Fragment, null,
+              wtRes.hasConflicts
+                ? h('div', { className: 'dc-conflict-list', role: 'status', 'aria-live': 'polite' },
+                  h('span', { style: { fontWeight: 600, color: '#dc2626' } },
+                    `⚠ 检测到合并冲突（${conflicts.length} 个文件，目标分支 ${wtRes.targetBranch || '当前分支'}）：`),
+                  conflicts.map((cf) => h('span', { key: cf, className: 'dc-conflict-file' }, `• ${cf}`)),
+                )
+                : h('div', { className: wtRes.ok === false ? 'dc-sub' : 'dc-sub', style: { color: wtRes.ok === false ? '#dc2626' : '#16a34a' } },
+                  wtRes.ok === false
+                    ? `合并结果：${wtRes.message || wtRes.reason || '失败'}`
+                    : (wtRes.dryRun
+                      ? `预演通过：目标分支 ${wtRes.targetBranch || ''}，领先 ${wtRes.commitsAhead ?? 0} 个提交，无冲突${wtRes.wouldAutoCommit ? '（正式合并将自动提交未提交改动）' : ''}`
+                      : `已成功合并到 ${wtRes.targetBranch || ''}${wtRes.commit ? ` (${wtRes.commit.slice(0, 8)})` : ''}`)),
+            ) : null,
+          );
+        }),
+      );
 
       const toggleFavorite = () => {
         if (!draft.provider || !draft.model) return;
@@ -907,39 +1626,104 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dc-badge' }, `v${state.version || '2.4.0'}`),
                 h('span', { className: state.bridge?.running ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-err' },
                   state.bridge?.running ? `● 桥接在线 127.0.0.1:${state.bridge.port}` : '● 桥接未运行'),
+                h('span', { className: sseStatus === 'connected' ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
+                  sseStatus === 'connected' ? '● SSE 实时推送' : '● 轮询 5s'),
                 pendingApprovals.length > 0
                   ? h('span', { className: 'dc-badge dc-badge-warn' }, `⚠ ${pendingApprovals.length} 个待审批`)
                   : null,
-                health.coolingCount > 0
-                  ? h('span', { className: 'dc-badge dc-badge-warn' }, `❄ ${health.coolingCount} 个模型冷却中`)
+                coolingLiveCount > 0
+                  ? h('span', { className: 'dc-badge dc-badge-warn' }, `❄ ${coolingLiveCount} 个模型冷却中`)
+                  : null,
+                halfOpenLiveCount > 0
+                  ? h('span', { className: 'dc-badge dc-badge-warn' }, `↻ ${halfOpenLiveCount} 个模型探测中`)
                   : null,
               ),
               h('div', { className: 'dc-sub' },
-                `当前接单模型：${formatModel(state.effectiveModel)} · 并发 ${state.concurrency?.activeTasks || 0}/${state.concurrency?.maxConcurrentTasks || 3} · 排队 ${state.concurrency?.queuedTasks || 0}`),
+                `当前接单模型：${formatModel(state.effectiveModel)} · 并发 ${queueState.active}/${queueState.maxConcurrent} · 排队 ${queueState.queued}${queueState.paused ? '（已暂停）' : ''}`),
             ),
             h('div', { className: 'dc-row' },
               h('label', { className: 'dc-switch' },
                 h('input', {
                   type: 'checkbox',
+                  'aria-label': '允许外部 AI 指挥开关',
                   checked: Boolean(draft.enabled),
                   onChange: (e) => void saveExactPatch({ enabled: e.target.checked }, e.target.checked ? '已开启接单' : '已暂停接单'),
                 }),
                 draft.enabled ? '允许外部 AI 指挥' : '已暂停接单',
               ),
-              h('button', { className: 'dc-btn', onClick: () => void refreshMeta() }, '刷新模型与客户端'),
+              h('button', { className: 'dc-btn', 'aria-label': '刷新模型目录与外部客户端状态', onClick: () => void refreshMeta() }, '刷新模型与客户端'),
               h('button', { className: 'dc-btn dc-btn-primary', disabled: saving, onClick: () => void saveFullConfig() },
                 saving ? '保存中...' : '保存全部设置'),
             ),
           ),
 
-          toast ? h('div', { className: toast.isError ? 'dc-toast dc-toast-err' : 'dc-toast' }, toast.text) : null,
+          // Accessible banner / toast notification region
+          h('div', { className: 'dc-banner-region', role: 'status', 'aria-live': 'polite' },
+            toast ? h('div', { className: toast.isError ? 'dc-toast dc-toast-err' : 'dc-toast' }, toast.text) : null,
+
+            // Plugin update banner
+            activeUpdate && activeUpdate.updateAvailable ? h('div', { className: 'dc-card dc-card-info' },
+              h('div', { className: 'dc-card-title' },
+                h('div', { className: 'dc-row' },
+                  h('span', null, `🆕 检测到插件新版本：${activeUpdate.runningVersion || state.version || '?'} → ${activeUpdate.diskVersion || '?'}`),
+                  h('span', { className: activeUpdate.safeToRestart ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-warn' },
+                    activeUpdate.safeToRestart ? '可安全重启' : '存在活跃任务，建议稍后重启'),
+                ),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm',
+                  'aria-label': '重新检查更新状态',
+                  onClick: () => void loadOptionalWave2(),
+                }, '重新检查'),
+              ),
+              activeUpdate.message ? h('div', { className: 'dc-sub' }, activeUpdate.message) : null,
+            ) : null,
+
+            // Crash recovery candidates card
+            activeRecovery.length > 0 ? h('div', { className: 'dc-card dc-card-warn' },
+              h('div', { className: 'dc-card-title' },
+                h('span', null, `🛟 发现 ${activeRecovery.length} 个中断任务可恢复续跑`),
+              ),
+              h('div', { className: 'dc-list' },
+                activeRecovery.map((item) => {
+                  const sid = item.sessionId || item.id;
+                  return h('div', { key: sid, className: 'dc-item' },
+                    h('div', { className: 'dc-item-top' },
+                      h('div', { className: 'dc-row' },
+                        h('span', { className: 'dc-item-title' }, item.title || sid),
+                        h('span', { className: 'dc-badge dc-badge-warn' }, item.reason || item.status || '上次中断'),
+                      ),
+                      h('div', { className: 'dc-row' },
+                        h('button', {
+                          className: 'dc-btn dc-btn-sm dc-btn-primary',
+                          'aria-label': `一键续跑中断任务 ${item.title || sid}`,
+                          onClick: () => void handleRecoveryAction('resume', sid),
+                        }, '一键续跑'),
+                        h('button', {
+                          className: 'dc-btn dc-btn-sm',
+                          'aria-label': `忽略中断任务 ${item.title || sid}`,
+                          onClick: () => void handleRecoveryAction('dismiss', sid),
+                        }, '忽略'),
+                      ),
+                    ),
+                    h('div', { className: 'dc-meta' },
+                      h('span', null, `会话：${sid}`),
+                      item.cwd ? h('span', null, `目录：${item.cwd}`) : null,
+                      (item.updatedAt || item.lastActivityAt || item.time)
+                        ? h('span', null, `时间：${formatDateTime(item.updatedAt || item.lastActivityAt || item.time)}`)
+                        : null,
+                    ),
+                  );
+                }),
+              ),
+            ) : null,
+          ),
 
           // 4-Tab Navigation
           h('div', { className: 'dc-tabs', role: 'tablist' },
             [
               { id: 'overview', label: '控制台总览' },
               { id: 'tasks', label: `任务监控 (${tasks.length}${runningCount ? ` · ${runningCount} 运行` : ''})` },
-              { id: 'models', label: `模型与路由${health.coolingCount ? ` (❄${health.coolingCount})` : ''}` },
+              { id: 'models', label: `模型与路由${coolingLiveCount ? ` (❄${coolingLiveCount})` : ''}${halfOpenLiveCount ? ` (↻${halfOpenLiveCount})` : ''}` },
               { id: 'advanced', label: `项目与高级 (${(draft.workspaceProfiles || []).length} Profile)` },
             ].map((tab) => h('button', {
               key: tab.id,
@@ -1072,17 +1856,52 @@ window.__ModuleLoader__.load({
               h('div', { className: 'dc-grid' },
                 h('input', {
                   className: 'dc-input',
+                  'aria-label': '快速派单目标目录',
                   placeholder: '可选：目标目录 cwd（留空则走默认工作区）',
                   value: quickCwd,
                   onChange: (e) => setQuickCwd(e.target.value),
                 }),
                 h('input', {
                   className: 'dc-input',
+                  'aria-label': '快速派单验收命令',
                   placeholder: '可选：自动验收命令（如 npm test）',
                   value: quickVerify,
                   onChange: (e) => setQuickVerify(e.target.value),
                 }),
+                h('select', {
+                  className: 'dc-select',
+                  'aria-label': '选择任务模板',
+                  value: quickTemplateId,
+                  onChange: (e) => {
+                    const tid = e.target.value;
+                    setQuickTemplateId(tid);
+                    const tpl = templates.find((t) => t.id === tid);
+                    if (tpl) {
+                      if (tpl.verifyCommand && !quickVerify.trim()) setQuickVerify(tpl.verifyCommand);
+                      if (tpl.priority !== undefined && tpl.priority !== null) setQuickPriority(String(tpl.priority));
+                    }
+                  },
+                },
+                  h('option', { value: '' }, '可选：不使用任务模板'),
+                  templates.map((tpl) => h('option', { key: tpl.id, value: tpl.id },
+                    `${tpl.name || tpl.id}${tpl.builtIn || tpl.builtin ? ' [内置]' : ''}`)),
+                ),
+                h('select', {
+                  className: 'dc-select',
+                  'aria-label': '选择任务优先级',
+                  value: quickPriority,
+                  onChange: (e) => setQuickPriority(e.target.value),
+                },
+                  h('option', { value: '5' }, '优先级：高 (+5)'),
+                  h('option', { value: '0' }, '优先级：默认 (0)'),
+                  h('option', { value: '-5' }, '优先级：低 (-5)'),
+                ),
               ),
+              quickTemplateId ? (() => {
+                const tpl = templates.find((t) => t.id === quickTemplateId);
+                return tpl ? h('div', { className: 'dc-sub' },
+                  `已选模板「${tpl.name}」${tpl.role ? ` · 角色 ${tpl.role}` : ''}${tpl.promptPrefix ? ` · 前缀：${String(tpl.promptPrefix).slice(0, 80)}` : ''}`) : null;
+              })() : null,
               h('div', { className: 'dc-row' },
                 h('button', {
                   className: 'dc-btn dc-btn-primary',
@@ -1091,23 +1910,90 @@ window.__ModuleLoader__.load({
                 }, dispatching ? '派单中...' : '立即派发给 DSH'),
               ),
             ),
+
+            // Charts & Export Report
+            h('div', { className: 'dc-row', style: { justifyContent: 'space-between' } },
+              h('span', { className: 'dc-sub' }, '近 7 天用量分布与报告导出'),
+              h('div', { className: 'dc-row' },
+                h('button', {
+                  className: 'dc-btn dc-btn-sm',
+                  'aria-label': '导出 Markdown 使用报告',
+                  onClick: () => void handleExportReport('markdown'),
+                }, '导出 Markdown'),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm',
+                  'aria-label': '导出 JSON 使用报告',
+                  onClick: () => void handleExportReport('json'),
+                }, '导出 JSON'),
+              ),
+            ),
+            h('div', { className: 'dc-charts-grid' },
+              renderBarChart({
+                title: '模型消耗对比（近 7 天）',
+                rows: modelChartRows,
+                metric: modelChartMetric,
+                metricOptions: [
+                  { id: 'tokens', label: 'Token' },
+                  { id: 'cost', label: '费用' },
+                  { id: 'calls', label: '调用' },
+                ],
+                onMetricChange: setModelChartMetric,
+                emptyText: '暂无模型用量统计记录。',
+                valueFormatter: (r) => {
+                  if (modelChartMetric === 'cost') return r.cost === null || r.cost === undefined ? 'N/A' : `${formatCost(r.cost)}${r.costEstimated ? '*' : ''}`;
+                  if (modelChartMetric === 'calls') return `${r.calls} 次`;
+                  return formatTokens(r.totalTokens);
+                },
+                subFormatter: (r) => {
+                  if (modelChartMetric === 'cost') return `${r.calls}次`;
+                  if (modelChartMetric === 'calls' && (r.succeeded !== undefined || r.failed !== undefined)) {
+                    return `✓${r.succeeded || 0}/✕${r.failed || 0}`;
+                  }
+                  return r.cost !== null && r.cost !== undefined ? formatCost(r.cost) : `${r.calls}次`;
+                },
+              }),
+              renderBarChart({
+                title: '项目排行（近 7 天）',
+                rows: projectChartRows,
+                metric: projectChartMetric,
+                metricOptions: [
+                  { id: 'tokens', label: 'Token' },
+                  { id: 'tasks', label: '任务数' },
+                ],
+                onMetricChange: setProjectChartMetric,
+                emptyText: '暂无项目维度统计记录。',
+                altColor: true,
+                valueFormatter: (r) => (projectChartMetric === 'tasks' ? `${r.dispatches} 单` : formatTokens(r.totalTokens)),
+                subFormatter: (r) => `✓${r.succeeded}/✕${r.failed}`,
+              }),
+            ),
           ) : null,
 
           // ================= TAB 2: TASKS =================
-          activeTab === 'tasks' ? h('div', { className: 'dc-card' },
+          activeTab === 'tasks' ? h(React.Fragment, null,
+            // Global Queue Control Bar
+            h('div', { className: 'dc-card' },
+              h('div', { className: 'dc-card-title' },
+                h('div', { className: 'dc-row' },
+                  h('span', null, '全局队列控制'),
+                  h('span', { className: queueState.paused ? 'dc-badge dc-badge-warn' : 'dc-badge dc-badge-ok' },
+                    queueState.paused ? '⏸ 已暂停派单' : '▶ 运行中'),
+                  h('span', { className: 'dc-badge dc-badge-run' }, `活跃 ${queueState.active}`),
+                  h('span', { className: 'dc-badge' }, `排队 ${queueState.queued}`),
+                  h('span', { className: 'dc-badge dc-badge-muted' }, `并发上限 ${queueState.maxConcurrent}`),
+                ),
+                h('button', {
+                  className: queueState.paused ? 'dc-btn dc-btn-sm dc-btn-ok' : 'dc-btn dc-btn-sm dc-btn-warn',
+                  'aria-label': queueState.paused ? '恢复全局队列派单' : '暂停全局队列派单',
+                  onClick: () => void handleQueueTogglePause(queueState.paused),
+                }, queueState.paused ? '▶ 恢复队列' : '⏸ 暂停队列'),
+              ),
+            ),
+
+            h('div', { className: 'dc-card' },
             h('div', { className: 'dc-card-title' },
               h('span', null, `任务实时监控 (${filteredTasks.length}/${tasks.length})`),
               h('div', { className: 'dc-row' },
-                [
-                  { id: 'all', label: '全部' },
-                  { id: 'running', label: '运行中' },
-                  { id: 'approval', label: '待审批' },
-                  { id: 'attention', label: '需关注' },
-                ].map((f) => h('button', {
-                  key: f.id,
-                  className: taskFilter === f.id ? 'dc-btn dc-btn-sm dc-btn-primary' : 'dc-btn dc-btn-sm',
-                  onClick: () => setTaskFilter(f.id),
-                }, f.label)),
                 h('button', {
                   className: 'dc-btn dc-btn-sm',
                   disabled: completedDeletableCount === 0,
@@ -1127,6 +2013,79 @@ window.__ModuleLoader__.load({
               ),
             ),
 
+            // Search & Filter Toolbar
+            h('div', { className: 'dc-toolbar' },
+              h('div', { className: 'dc-row' },
+                h('input', {
+                  className: 'dc-input dc-input-sm',
+                  style: { minWidth: 200 },
+                  'aria-label': '搜索任务标题、目录或会话 ID',
+                  placeholder: '搜索标题 / 目录 / sessionId...',
+                  value: taskSearch,
+                  onChange: (e) => setTaskSearch(e.target.value),
+                }),
+                h('select', {
+                  className: 'dc-select dc-select-sm',
+                  'aria-label': '按项目筛选任务',
+                  value: projectFilter,
+                  onChange: (e) => setProjectFilter(e.target.value),
+                },
+                  h('option', { value: '' }, `全部项目 (${projectOptions.length})`),
+                  projectOptions.map((proj) => h('option', { key: proj, value: proj }, proj)),
+                ),
+              ),
+              h('div', { className: 'dc-row' },
+                [
+                  { id: 'all', label: '全部' },
+                  { id: 'running', label: '运行中' },
+                  { id: 'input-required', label: '待审批' },
+                  { id: 'idle', label: '空闲/完成' },
+                  { id: 'error', label: '异常' },
+                  { id: 'budget-tripped', label: '预算熔断' },
+                ].map((f) => h('button', {
+                  key: f.id,
+                  className: taskFilter === f.id ? 'dc-btn dc-btn-sm dc-btn-primary' : 'dc-btn dc-btn-sm',
+                  'aria-pressed': taskFilter === f.id,
+                  onClick: () => setTaskFilter(f.id),
+                }, f.label)),
+              ),
+            ),
+
+            // Bulk Selection Bar
+            filteredTasks.length > 0 ? h('div', { className: 'dc-row', style: { justifyContent: 'space-between' } },
+              h('label', { className: 'dc-switch' },
+                h('input', {
+                  type: 'checkbox',
+                  className: 'dc-checkbox',
+                  'aria-label': '全选当前筛选的任务',
+                  checked: allFilteredSelected,
+                  onChange: (e) => {
+                    const checked = e.target.checked;
+                    setSelectedTaskIds((prev) => {
+                      const next = { ...prev };
+                      for (const id of filteredTaskIds) {
+                        if (checked) next[id] = true;
+                        else delete next[id];
+                      }
+                      return next;
+                    });
+                  },
+                }),
+                `全选当前筛选（已选 ${totalSelectedCount} 项）`,
+              ),
+              totalSelectedCount > 0 ? h('div', { className: 'dc-row' },
+                h('button', {
+                  className: 'dc-btn dc-btn-sm',
+                  onClick: () => setSelectedTaskIds({}),
+                }, '取消选择'),
+                h('button', {
+                  className: 'dc-btn dc-btn-sm dc-btn-danger',
+                  'aria-label': `批量删除选中的 ${totalSelectedCount} 个任务`,
+                  onClick: () => void handleBulkDeleteSelected(),
+                }, `批量删除选中 (${totalSelectedCount})`),
+              ) : null,
+            ) : null,
+
             filteredTasks.length === 0
               ? h('div', { className: 'dc-sub' }, '当前筛选下暂无任务记录。')
               : h('div', { className: 'dc-list' },
@@ -1135,6 +2094,7 @@ window.__ModuleLoader__.load({
                   const diffState = expandedDiff[task.sessionId];
                   const logState = expandedLogs[task.sessionId];
                   const swOpen = Boolean(switchOpen[task.sessionId]);
+                  const isChecked = Boolean(selectedTaskIds[task.sessionId]);
                   const changedFiles = diffState?.changes?.available
                     ? [
                       ...(diffState.changes.added || []).map((f) => ({ op: '+', file: f })),
@@ -1146,6 +2106,18 @@ window.__ModuleLoader__.load({
                   return h('div', { key: task.sessionId, className: 'dc-item' },
                     h('div', { className: 'dc-item-top' },
                       h('div', { className: 'dc-row' },
+                        h('input', {
+                          type: 'checkbox',
+                          className: 'dc-checkbox',
+                          'aria-label': `选中任务 ${task.title || task.sessionId}`,
+                          checked: isChecked,
+                          onChange: (e) => setSelectedTaskIds((prev) => {
+                            const next = { ...prev };
+                            if (e.target.checked) next[task.sessionId] = true;
+                            else delete next[task.sessionId];
+                            return next;
+                          }),
+                        }),
                         h('span', { className: 'dc-item-title' }, task.title || task.sessionId),
                         h('span', { className: sm.cls }, sm.label),
                         task.escalatedModel ? h('span', { className: 'dc-badge dc-badge-run' }, '已升级深思') : null,
@@ -1156,6 +2128,16 @@ window.__ModuleLoader__.load({
                           : null,
                       ),
                       h('div', { className: 'dc-row' },
+                        h('select', {
+                          className: 'dc-select dc-select-sm',
+                          'aria-label': `调整任务 ${task.title || task.sessionId} 优先级`,
+                          value: String(Number(task.priority) > 0 ? 5 : (Number(task.priority) < 0 ? -5 : 0)),
+                          onChange: (e) => void handleTaskPriority(task.sessionId, e.target.value),
+                        },
+                          h('option', { value: '5' }, '高 +5'),
+                          h('option', { value: '0' }, '默认 0'),
+                          h('option', { value: '-5' }, '低 -5'),
+                        ),
                         h('button', { className: 'dc-btn dc-btn-sm', onClick: () => void handleToggleLogs(task.sessionId) },
                           logState?.open ? '收起日志' : '实时日志'),
                         h('button', { className: 'dc-btn dc-btn-sm', onClick: () => void handleToggleDiff(task.sessionId) },
@@ -1269,6 +2251,15 @@ window.__ModuleLoader__.load({
                   );
                 }),
               ),
+          ),
+
+            // Upgraded Worktree panel inside Tasks tab
+            worktrees.length > 0 ? h('div', { className: 'dc-card' },
+              h('div', { className: 'dc-card-title' },
+                h('span', null, `隔离 Worktree 管理 (${worktrees.length})`),
+              ),
+              renderWorktreeList(),
+            ) : null,
           ) : null,
 
           // ================= TAB 3: MODELS & ROUTING =================
@@ -1387,6 +2378,7 @@ window.__ModuleLoader__.load({
                   h('button', {
                     className: 'dc-btn dc-btn-sm',
                     style: { padding: '0 5px', marginLeft: 4 },
+                    'aria-label': `移除备用模型 ${fb.provider}/${fb.model}`,
                     onClick: () => updateDraft({ fallbackModels: draft.fallbackModels.filter((_, i) => i !== idx) }),
                   }, '×'),
                 )),
@@ -1413,15 +2405,25 @@ window.__ModuleLoader__.load({
                   h('input', { className: 'dc-input', type: 'number', value: numInputs.modelCooldownSec, onChange: (e) => updateNumInput('modelCooldownSec', e.target.value) }),
                 ),
               ),
-              (health.items || []).length > 0 ? h('div', { className: 'dc-list' },
-                health.items.map((item) => h('div', { key: item.modelKey, className: 'dc-item-top' },
-                  h('span', { className: 'dc-sub' }, `${item.modelKey} · 连续失败 ${item.failures} 次${item.lastError ? ` · ${item.lastError.slice(0, 70)}` : ''}`),
-                  h('div', { className: 'dc-row' },
-                    h('span', { className: item.coolingDown ? 'dc-badge dc-badge-warn' : 'dc-badge dc-badge-ok' },
-                      item.coolingDown ? `冷却中 (${item.remainingSec}s)` : '健康'),
-                    h('button', { className: 'dc-btn dc-btn-sm', onClick: () => void handleResetHealth(item.modelKey) }, '复位'),
-                  ),
-                )),
+              healthItemsLive.length > 0 ? h('div', { className: 'dc-list' },
+                healthItemsLive.map((item) => {
+                  const cb = circuitStateMeta({ ...item, state: item._cbState, coolingDown: item._cbState === 'open' });
+                  return h('div', { key: item.modelKey, className: 'dc-item-top' },
+                    h('span', { className: 'dc-sub' }, `${item.modelKey} · 连续失败 ${item.failures} 次${item.lastError ? ` · ${item.lastError.slice(0, 70)}` : ''}`),
+                    h('div', { className: 'dc-row' },
+                      item.probeInFlight
+                        ? h('span', { className: 'dc-badge dc-badge-run' }, '探测请求进行中')
+                        : null,
+                      h('span', { className: cb.cls },
+                        cb.state === 'open' ? `冷却 (${item._remainingSec}s)` : cb.label),
+                      h('button', {
+                        className: 'dc-btn dc-btn-sm',
+                        'aria-label': `复位模型 ${item.modelKey} 健康状态`,
+                        onClick: () => void handleResetHealth(item.modelKey),
+                      }, '复位'),
+                    ),
+                  );
+                }),
               ) : h('div', { className: 'dc-sub' }, '所有模型均健康，暂无触发熔断冷却记录。'),
 
               h('div', { className: 'dc-label', style: { marginTop: 6 } }, '自定义模型单价（每百万 Token 美元，用于统计看板费用估算）'),
@@ -1437,6 +2439,7 @@ window.__ModuleLoader__.load({
                   h('button', {
                     className: 'dc-btn dc-btn-sm',
                     style: { padding: '0 5px', marginLeft: 4 },
+                    'aria-label': `删除单价 ${mk}`,
                     onClick: () => {
                       const next = { ...(draft.modelPricing || {}) };
                       delete next[mk];
@@ -1560,21 +2563,119 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               ),
-              worktrees.length > 0 ? h('div', { className: 'dc-list' },
-                worktrees.map((wt) => h('div', { key: wt.id, className: 'dc-item-top' },
-                  h('span', { className: 'dc-sub' }, `Worktree: ${wt.branchName || wt.id} (${wt.worktreeRoot})`),
-                  h('button', {
-                    className: 'dc-btn dc-btn-sm dc-btn-danger',
-                    onClick: async () => {
-                      try {
-                        const res = await apiRequest(ROUTES.worktreeCleanup, { method: 'POST', body: JSON.stringify({ id: wt.id, deleteBranch: true }) });
-                        setState((p) => (p ? { ...p, worktrees: res.worktrees } : p));
-                        showToast(`已清理 Worktree ${wt.id}`);
-                      } catch (err) { showToast(`清理失败：${err.message}`, true); }
-                    },
-                  }, '清理'),
-                )),
-              ) : null,
+              worktrees.length > 0 ? renderWorktreeList() : null,
+            ),
+
+            // Task Templates CRUD Card
+            h('div', { className: 'dc-card' },
+              h('div', { className: 'dc-card-title' },
+                h('span', null, `3.5. 任务模板管理（内置与自定义，共 ${templates.length} 个）`),
+                editingTemplateId ? h('button', {
+                  className: 'dc-btn dc-btn-sm',
+                  onClick: resetTemplateForm,
+                }, '取消编辑') : null,
+              ),
+              h('div', { className: 'dc-grid' },
+                h('input', {
+                  className: 'dc-input',
+                  'aria-label': '模板名称',
+                  placeholder: '模板名称（如 修复单测）',
+                  value: templateDraft.name,
+                  onChange: (e) => setTemplateDraft((p) => ({ ...p, name: e.target.value })),
+                }),
+                h('input', {
+                  className: 'dc-input',
+                  'aria-label': '模板描述',
+                  placeholder: '描述（可选）',
+                  value: templateDraft.description,
+                  onChange: (e) => setTemplateDraft((p) => ({ ...p, description: e.target.value })),
+                }),
+                h('select', {
+                  className: 'dc-select',
+                  'aria-label': '模板默认角色',
+                  value: templateDraft.role,
+                  onChange: (e) => setTemplateDraft((p) => ({ ...p, role: e.target.value })),
+                },
+                  h('option', { value: '' }, '默认角色（跟随主模型）'),
+                  h('option', { value: 'coding' }, '常规编码 (coding)'),
+                  h('option', { value: 'vision' }, '视觉识图 (vision)'),
+                  h('option', { value: 'reasoning' }, '疑难深思 (reasoning)'),
+                ),
+                h('select', {
+                  className: 'dc-select',
+                  'aria-label': '模板默认优先级',
+                  value: templateDraft.priority,
+                  onChange: (e) => setTemplateDraft((p) => ({ ...p, priority: e.target.value })),
+                },
+                  h('option', { value: '5' }, '优先级：高 (+5)'),
+                  h('option', { value: '0' }, '优先级：默认 (0)'),
+                  h('option', { value: '-5' }, '优先级：低 (-5)'),
+                ),
+                h('input', {
+                  className: 'dc-input',
+                  'aria-label': '模板验收命令',
+                  placeholder: '默认验收命令（如 npm test）',
+                  value: templateDraft.verifyCommand,
+                  onChange: (e) => setTemplateDraft((p) => ({ ...p, verifyCommand: e.target.value })),
+                }),
+              ),
+              h('textarea', {
+                className: 'dc-textarea',
+                style: { minHeight: 68 },
+                'aria-label': '模板提示词前缀',
+                placeholder: '提示词前缀（promptPrefix，派单时自动前置）',
+                value: templateDraft.promptPrefix,
+                onChange: (e) => setTemplateDraft((p) => ({ ...p, promptPrefix: e.target.value })),
+              }),
+              h('div', { className: 'dc-row' },
+                h('button', {
+                  className: 'dc-btn dc-btn-sm dc-btn-primary',
+                  onClick: () => void handleSaveTemplate(),
+                }, editingTemplateId ? '保存模板修改' : '+ 新增自定义模板'),
+              ),
+              templates.length > 0 ? h('div', { className: 'dc-list' },
+                templates.map((tpl) => {
+                  const isBuiltIn = Boolean(tpl.builtIn || tpl.builtin || tpl.readonly);
+                  return h('div', { key: tpl.id, className: 'dc-item' },
+                    h('div', { className: 'dc-item-top' },
+                      h('div', { className: 'dc-row' },
+                        h('span', { className: 'dc-item-title' }, tpl.name || tpl.id),
+                        h('span', { className: isBuiltIn ? 'dc-badge dc-badge-muted' : 'dc-badge dc-badge-ok' },
+                          isBuiltIn ? '内置' : '自定义'),
+                        tpl.role ? h('span', { className: 'dc-badge' }, `角色: ${tpl.role}`) : null,
+                        Number(tpl.priority) ? h('span', { className: 'dc-badge' }, `优先级: ${tpl.priority}`) : null,
+                      ),
+                      !isBuiltIn ? h('div', { className: 'dc-row' },
+                        h('button', {
+                          className: 'dc-btn dc-btn-sm',
+                          'aria-label': `编辑模板 ${tpl.name || tpl.id}`,
+                          onClick: () => {
+                            setEditingTemplateId(tpl.id);
+                            setTemplateDraft({
+                              name: tpl.name || '',
+                              description: tpl.description || '',
+                              promptPrefix: tpl.promptPrefix || '',
+                              role: tpl.role || '',
+                              verifyCommand: tpl.verifyCommand || '',
+                              priority: String(tpl.priority ?? 0),
+                            });
+                          },
+                        }, '编辑'),
+                        h('button', {
+                          className: 'dc-btn dc-btn-sm dc-btn-danger',
+                          'aria-label': `删除模板 ${tpl.name || tpl.id}`,
+                          onClick: () => void handleDeleteTemplate(tpl),
+                        }, '删除'),
+                      ) : null,
+                    ),
+                    tpl.description ? h('div', { className: 'dc-sub' }, tpl.description) : null,
+                    h('div', { className: 'dc-meta' },
+                      tpl.verifyCommand ? h('span', null, `验收：${tpl.verifyCommand}`) : null,
+                      tpl.promptPrefix ? h('span', null, `前缀：${String(tpl.promptPrefix).slice(0, 90)}`) : null,
+                    ),
+                  );
+                }),
+              ) : h('div', { className: 'dc-sub' }, '暂无任务模板（若后端为旧版则自动隐藏）。'),
             ),
 
             // External Clients & Prompts

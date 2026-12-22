@@ -405,16 +405,16 @@ describe('E2E: Bridge + Adapter + Panel Routes + real MCP stdio server', () => {
 
     const mcp = createMcpClient(store.bridgePath);
     try {
-      // 1. Initialize & list all 22 MCP tools
+      // 1. Initialize & list all 28 MCP tools
       const init = await mcp.rpc('initialize', { protocolVersion: '2024-11-05' });
-      assert.equal(init.result.serverInfo.version, '2.4.0');
+      assert.equal(init.result.serverInfo.version, '2.5.0');
       const toolsResp = await mcp.rpc('tools/list');
-      assert.equal(toolsResp.result.tools.length, 22);
+      assert.equal(toolsResp.result.tools.length, 28);
 
       // 2. dsh_status & concurrency sanity (queuedTasks must be 0 when idle)
       const st = await mcp.callTool('dsh_status');
       assert.equal(st.ok, true);
-      assert.equal(st.version, '2.4.0');
+      assert.equal(st.version, '2.5.0');
       assert.equal(st.concurrency.queuedTasks, 0);
 
       // 3. Fallback + Circuit Breaker cooldown + manual reset
@@ -582,7 +582,7 @@ describe('E2E: Bridge + Adapter + Panel Routes + real MCP stdio server', () => {
       // Panel routes smoke check (.state / .meta / .live / .logs / .delete-completed)
       const pState = await host.callPanel(PANEL_ROUTES.state);
       assert.equal(pState.status, 200);
-      assert.equal(pState.data.version, '2.4.0');
+      assert.equal(pState.data.version, '2.5.0');
       const pLive = await host.callPanel(PANEL_ROUTES.live);
       assert.equal(pLive.status, 200);
       assert.equal(pLive.data.ok, true);

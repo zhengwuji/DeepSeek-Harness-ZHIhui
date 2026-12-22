@@ -1,4 +1,4 @@
-# DSH Commander (`dsh-commander` v2.4.0) — AI 协同使用教程
+# DSH Commander (`dsh-commander` v2.5.0) — AI 协同使用教程
 
 > 本文档面向接入本项目的 **外部 AI 助手 / Agent**（如 Antigravity、Claude Code、Codex、Cursor、Windsurf 或自研 Agent），帮助你快速接入并通过本机安全桥接指挥 **DSH Desktop** 完成开发、验收、审批、审核与交付闭环。
 
@@ -98,7 +98,7 @@
 
 ---
 
-## 五、22 个 MCP 工具速查表
+## 五、28 个 MCP 工具速查表
 
 ### 1. 状态、模型与配置管理（6 个）
 | 工具名 | 用途 | 关键参数 |
@@ -113,7 +113,7 @@
 ### 2. 派单、并行、监控与远程审批（6 个）
 | 工具名 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
-| `dsh_dispatch_task` | 派发单任务（默认等待完成并跑自动验收门禁） | **必填** `prompt`；常用 `cwd`、`workspaceId`、`title`、`role`、`images`、`verifyCommand`、`maxVerifyRetries`、`wait`、`autoContinue`、`timeoutSec` |
+| `dsh_dispatch_task` | 派发单任务（默认等待完成并跑自动验收门禁，支持 SSE 实时进度） | **必填** `prompt`；常用 `cwd`、`workspaceId`、`title`、`role`、`templateId`、`priority`、`images`、`verifyCommand`、`maxVerifyRetries`、`wait`、`autoContinue`、`timeoutSec` |
 | `dsh_dispatch_batch` | 批量派单（最多 10 个，支持同仓库 Worktree 隔离并行） | **必填** `tasks[]`；可选 `wait`、`isolateWorktree` |
 | `dsh_wait_session` | 等待运行中会话完成（支持 SSE→MCP `progress` 实时上报） | **必填** `sessionId`；可选 `afterSeq`、`verifyCommand`、`timeoutSec` |
 | `dsh_followup_task` | 打回返工、报错修复或追加指令（第 2 轮起自动升级深思模型） | **必填** `sessionId`, `prompt`；可选 `images`、`verifyCommand`、`role`、`resetBudget`、`wait`、`timeoutSec` |
@@ -137,6 +137,16 @@
 | `dsh_delete_session` | 删除单个会话或传 `deleteCompleted=true` 批量删已完工远程会话（含左侧栏与快照） | `sessionId` 或 `deleteCompleted`、`sessionIds[]` |
 | `dsh_cleanup_checkpoints` | 查看检查点磁盘占用或执行垃圾回收（自动保护活跃任务） | `action`（`status`/`gc`）, `maxCount`, `maxTotalMb`, `forceAll` |
 | `dsh_cleanup_worktree` | 列出或清理 `isolateWorktree` 创建的隔离 Git Worktree 及分支 | `action`（`list`/`remove`）, `id`, `worktreeRoot`, `deleteBranch` |
+
+### 5. v2.5.0 新增协作、模板、队列与报告工具（6 个）
+| 工具名 | 用途 | 关键参数 |
+| :--- | :--- | :--- |
+| `dsh_get_logs` | 读取会话增量工具/执行日志 | **必填** `sessionId`；可选 `afterSeq`、`limit` |
+| `dsh_merge_worktree` | 预演合并（dryRun）、正式合并、冲突检测与自动清理隔离 Worktree | **必填** `id`；可选 `targetBranch`、`dryRun`、`autoCommit`、`autoCommitMessage`、`cleanup`、`deleteBranch` |
+| `dsh_manage_templates` | 管理内置与自定义任务模板 | `action`（`list`/`upsert`/`delete`）, `id`, `template` |
+| `dsh_queue_control` | 查看、暂停/恢复全局任务队列或调整任务优先级 | `action`（`status`/`pause`/`resume`/`priority`）, `sessionId`, `priority` |
+| `dsh_recovery` | 查看、忽略或续跑上次异常中断的崩溃恢复候选任务 | `action`（`list`/`dismiss`/`resume`）, `sessionId` |
+| `dsh_export_report` | 导出统计与验收报告 | `format`（`json`/`markdown`） |
 
 ---
 

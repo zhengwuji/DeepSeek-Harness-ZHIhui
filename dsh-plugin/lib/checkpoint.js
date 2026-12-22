@@ -471,7 +471,89 @@ export function computeChanges(cwd, sessionId, checkpointsDir) {
   };
 }
 
-function buildSimpleUnifiedDiff(relPath, beforeText, afterText) {
+function computeMyersDiffOps(midA, midB, offsetA, offsetB) {
+  const n = midA.length;
+  const m = midB.length;
+  const max = n + m;
+  const offset = max;
+  const trace = [];
+  let v = new Int32Array(2 * max + 1);
+
+  for (let d = 0; d <= max; d += 1) {
+    trace.push(v.slice());
+    let found = false;
+    for (let k = -d; k <= d; k += 2) {
+      let x;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < n && y < m && midA[x] === midB[y]) {
+        x += 1;
+        y += 1;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        found = true;
+        break;
+      }
+    }
+    if (found) break;
+  }
+
+  // Backtrack edit script in reverse
+  const revOps = [];
+  let x = n;
+  let y = m;
+  for (let d = trace.length - 1; d >= 0; d -= 1) {
+    const vd = trace[d];
+    const k = x - y;
+    let prevK;
+    if (k === -d || (k !== d && vd[offset + k - 1] < vd[offset + k + 1])) {
+      prevK = k + 1;
+    } else {
+      prevK = k - 1;
+    }
+    const prevX = vd[offset + prevK];
+    const prevY = prevX - prevK;
+
+    while (x > prevX && y > prevY) {
+      x -= 1;
+      y -= 1;
+      revOps.push({ type: 'eq', line: midA[x], aIdx: offsetA + x, bIdx: offsetB + y });
+    }
+    if (d > 0) {
+      if (x === prevX) {
+        y -= 1;
+        revOps.push({ type: 'add', line: midB[y], aIdx: offsetA + x, bIdx: offsetB + y });
+      } else {
+        x -= 1;
+        revOps.push({ type: 'del', line: midA[x], aIdx: offsetA + x, bIdx: offsetB + y });
+      }
+    }
+  }
+  revOps.reverse();
+  return revOps;
+}
+
+function truncateAtLineBoundary(text, maxChars) {
+  if (text.length <= maxChars) return { text, truncated: false };
+  let cut = maxChars;
+  if (cut > 0) {
+    const prev = text.charCodeAt(cut - 1);
+    if (prev >= 0xD800 && prev <= 0xDBFF) cut -= 1;
+  }
+  const lastNl = text.lastIndexOf('\n', cut);
+  if (lastNl >= Math.floor(maxChars * 0.5)) {
+    cut = lastNl;
+  }
+  return { text: text.slice(0, cut), truncated: true };
+}
+
+export function buildSimpleUnifiedDiff(relPath, beforeText, afterText) {
+  const CONTEXT = 3;
   const a = beforeText === null ? [] : beforeText.replace(/\r\n/g, '\n').split('\n');
   const b = afterText === null ? [] : afterText.replace(/\r\n/g, '\n').split('\n');
 
@@ -494,7 +576,7 @@ function buildSimpleUnifiedDiff(relPath, beforeText, afterText) {
     return [...header, `@@ -1,${preview.length} +0,0 @@`, ...lines].join('\n');
   }
 
-  // Trim common prefix & suffix for concise hunk output
+  // Trim common prefix & suffix for fast diffing
   let start = 0;
   while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
   let endA = a.length - 1;
@@ -506,25 +588,76 @@ function buildSimpleUnifiedDiff(relPath, beforeText, afterText) {
 
   if (start > endA && start > endB) return '';
 
-  const ctxStart = Math.max(0, start - 3);
-  const ctxEndA = Math.min(a.length - 1, endA + 3);
-  const ctxEndB = Math.min(b.length - 1, endB + 3);
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
 
-  const hunkLines = [];
-  for (let i = ctxStart; i < start; i += 1) hunkLines.push(` ${a[i]}`);
-  const delSlice = a.slice(start, endA + 1);
-  const addSlice = b.slice(start, endB + 1);
-  for (const l of delSlice.slice(0, 100)) hunkLines.push(`-${l}`);
-  if (delSlice.length > 100) hunkLines.push(`-... (${delSlice.length - 100} removed lines omitted)`);
-  for (const l of addSlice.slice(0, 100)) hunkLines.push(`+${l}`);
-  if (addSlice.length > 100) hunkLines.push(`+... (${addSlice.length - 100} added lines omitted)`);
-  for (let i = endA + 1; i <= ctxEndA; i += 1) hunkLines.push(` ${a[i]}`);
+  // Fallback to single hunk only for very large diffs / files (> 2000 lines)
+  if (a.length > 2000 || b.length > 2000 || midA.length + midB.length > 2000) {
+    const ctxStart = Math.max(0, start - CONTEXT);
+    const ctxEndA = Math.min(a.length - 1, endA + CONTEXT);
+    const ctxEndB = Math.min(b.length - 1, endB + CONTEXT);
+    const hunkLines = [];
+    for (let i = ctxStart; i < start; i += 1) hunkLines.push(` ${a[i]}`);
+    for (const l of midA.slice(0, 100)) hunkLines.push(`-${l}`);
+    if (midA.length > 100) hunkLines.push(`-... (${midA.length - 100} removed lines omitted)`);
+    for (const l of midB.slice(0, 100)) hunkLines.push(`+${l}`);
+    if (midB.length > 100) hunkLines.push(`+... (${midB.length - 100} added lines omitted)`);
+    for (let i = endA + 1; i <= ctxEndA; i += 1) hunkLines.push(` ${a[i]}`);
+    return [
+      ...header,
+      `@@ -${ctxStart + 1},${ctxEndA - ctxStart + 1} +${ctxStart + 1},${ctxEndB - ctxStart + 1} @@`,
+      ...hunkLines,
+    ].join('\n');
+  }
 
-  return [
-    ...header,
-    `@@ -${ctxStart + 1},${ctxEndA - ctxStart + 1} +${ctxStart + 1},${ctxEndB - ctxStart + 1} @@`,
-    ...hunkLines,
-  ].join('\n');
+  const allOps = [];
+  for (let i = 0; i < start; i += 1) {
+    allOps.push({ type: 'eq', line: a[i], aIdx: i, bIdx: i });
+  }
+  const midOps = computeMyersDiffOps(midA, midB, start, start);
+  for (const op of midOps) allOps.push(op);
+  for (let i = endA + 1; i < a.length; i += 1) {
+    allOps.push({ type: 'eq', line: a[i], aIdx: i, bIdx: endB + 1 + (i - (endA + 1)) });
+  }
+
+  // Group changed regions with `CONTEXT` lines of context (merge when gap <= 2 * CONTEXT)
+  const changeIndices = [];
+  for (let i = 0; i < allOps.length; i += 1) {
+    if (allOps[i].type !== 'eq') changeIndices.push(i);
+  }
+  if (changeIndices.length === 0) return '';
+
+  const groups = [];
+  let gStart = Math.max(0, changeIndices[0] - CONTEXT);
+  let gEnd = Math.min(allOps.length - 1, changeIndices[0] + CONTEXT);
+  for (let i = 1; i < changeIndices.length; i += 1) {
+    const nextStart = Math.max(0, changeIndices[i] - CONTEXT);
+    const nextEnd = Math.min(allOps.length - 1, changeIndices[i] + CONTEXT);
+    if (nextStart <= gEnd + 1) {
+      gEnd = nextEnd;
+    } else {
+      groups.push([gStart, gEnd]);
+      gStart = nextStart;
+      gEnd = nextEnd;
+    }
+  }
+  groups.push([gStart, gEnd]);
+
+  const out = [...header];
+  for (const [s, e] of groups) {
+    const slice = allOps.slice(s, e + 1);
+    const aCount = slice.filter((o) => o.type !== 'add').length;
+    const bCount = slice.filter((o) => o.type !== 'del').length;
+    const firstOp = slice[0];
+    const aStart = aCount === 0 ? firstOp.aIdx : firstOp.aIdx + 1;
+    const bStart = bCount === 0 ? firstOp.bIdx : firstOp.bIdx + 1;
+    out.push(`@@ -${aStart},${aCount} +${bStart},${bCount} @@`);
+    for (const op of slice) {
+      const prefix = op.type === 'del' ? '-' : (op.type === 'add' ? '+' : ' ');
+      out.push(`${prefix}${op.line}`);
+    }
+  }
+  return out.join('\n');
 }
 
 function readTextPreview(filePath) {
@@ -590,13 +723,17 @@ export function computeUnifiedDiff(cwd, sessionId, checkpointsDir, options = {})
     const relPrefix = changes.relPrefix || '';
     const baseRef = meta?.baseRef || 'HEAD';
 
-    // 1. Tracked / modified / deleted / staged-added files via `git diff`
+    // 1. Tracked / modified / deleted / staged-added files via chunked `git diff` (<= 40 files per invocation)
     const repoPaths = selected.map((f) => toRepoRelative(f, relPrefix));
-    try {
-      const gitDiff = runGit(gitRoot, ['diff', '--unified=3', baseRef, '--', ...repoPaths]);
-      if (gitDiff) chunks.push(gitDiff);
-    } catch {
-      // ignore if empty repo without HEAD
+    const GIT_DIFF_CHUNK_SIZE = 40;
+    for (let i = 0; i < repoPaths.length; i += GIT_DIFF_CHUNK_SIZE) {
+      const pathChunk = repoPaths.slice(i, i + GIT_DIFF_CHUNK_SIZE);
+      try {
+        const gitDiff = runGit(gitRoot, ['diff', '--unified=3', baseRef, '--', ...pathChunk]);
+        if (gitDiff) chunks.push(gitDiff);
+      } catch {
+        // ignore if empty repo without HEAD
+      }
     }
 
     // 2. Untracked new files preview
@@ -640,7 +777,8 @@ export function computeUnifiedDiff(cwd, sessionId, checkpointsDir, options = {})
   let combined = chunks.filter(Boolean).join('\n\n');
   let truncated = false;
   if (combined.length > maxChars) {
-    combined = `${combined.slice(0, maxChars)}\n\n... [diff truncated at ${maxChars} chars; pass specific files[] to inspect more]`;
+    const sliced = truncateAtLineBoundary(combined, maxChars);
+    combined = `${sliced.text}\n\n... [diff truncated at ${maxChars} chars; pass specific files[] to inspect more]`;
     truncated = true;
   }
 
@@ -780,13 +918,27 @@ export function rollbackCheckpoint(sessionId, checkpointsDir, options = {}) {
     let restoredCount = 0;
     let removedCount = 0;
     const skippedUnbacked = [];
+    const skippedNewFiles = [];
     const filesAffected = [];
+
+    const isPartialBackup = meta.backupComplete === false
+      || meta.truncatedScan === true
+      || meta.partial === true
+      || (Array.isArray(meta.unbackedFiles) && meta.unbackedFiles.length > 0);
+    const safeDeleteList = Array.isArray(options?.safeDeleteFiles)
+      ? options.safeDeleteFiles
+      : (Array.isArray(meta.safeDeleteFiles) ? meta.safeDeleteFiles : []);
+    const safeDeleteSet = new Set(safeDeleteList.map(normalizeRelPath).filter(Boolean));
 
     const targetAdded = changesBefore.added.filter((f) => !filterSet || filterSet.has(f));
     const targetRestore = [...changesBefore.modified, ...changesBefore.deleted]
       .filter((f) => !filterSet || filterSet.has(f));
 
     for (const rel of targetAdded) {
+      if (isPartialBackup && !safeDeleteSet.has(rel)) {
+        skippedNewFiles.push(rel);
+        continue;
+      }
       const full = path.join(cwd, rel);
       try {
         fs.rmSync(full, { recursive: true, force: true });
@@ -810,6 +962,8 @@ export function rollbackCheckpoint(sessionId, checkpointsDir, options = {}) {
       }
     }
 
+    const partialRollback = isPartialBackup || skippedUnbacked.length > 0 || skippedNewFiles.length > 0;
+
     if (!selective) {
       meta.rolledBackAt = new Date().toISOString();
     } else {
@@ -822,9 +976,11 @@ export function rollbackCheckpoint(sessionId, checkpointsDir, options = {}) {
       selective,
       cwd,
       backupComplete: meta.backupComplete !== false,
+      partialRollback,
       restoredFiles: restoredCount,
       removedNewFiles: removedCount,
       skippedUnbacked,
+      skippedNewFiles,
       filesAffected,
     };
   }
@@ -910,7 +1066,8 @@ export function gcCheckpoints(checkpointsDir, { maxCount = 20, maxTotalMb = 200,
   const usage = getCheckpointsDiskUsage(checkpointsDir);
   const keepSet = new Set(keepSessionIds || []);
   const maxBytes = Math.max(1, Number(maxTotalMb) || 200) * 1024 * 1024;
-  const limitCount = Math.max(0, Number(maxCount) || 20);
+  const rawMaxCount = maxCount !== undefined && maxCount !== null && maxCount !== '' ? Number(maxCount) : 20;
+  const limitCount = Number.isFinite(rawMaxCount) ? Math.max(0, rawMaxCount) : 20;
 
   let remainingCount = usage.count;
   let remainingBytes = usage.totalBytes;

@@ -13,16 +13,39 @@ export function escapeXml(str) {
 }
 
 /**
+ * Validate optional click URL for Toast launch attribute.
+ * Only permits http://, https://, or dsh-commander:// with no whitespace or control characters.
+ */
+export function sanitizeClickUrl(url) {
+  if (typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  if (/[\u0000-\u001f\u007f\s<>"'`]/.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (!['http:', 'https:', 'dsh-commander:'].includes(parsed.protocol)) return '';
+    return trimmed;
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Build safe Toast XML and PowerShell script using Base64-encoded UTF-8 XML payload.
  * Because the embedded literal is pure Base64 ([A-Za-z0-9+/=]), PowerShell variable expansion
  * (`$var`, `$(...)`, backticks) and quote/XML injection are completely impossible.
  */
-export function buildToastPayload({ title, body, silent = true }) {
+export function buildToastPayload({ title, body, silent = true, clickUrl = '', sessionId = '' }) {
   const safeTitle = escapeXml(String(title || 'DSH 指挥中心').slice(0, 100));
   const safeBody = escapeXml(String(body || '').slice(0, 240));
+  const candidateUrl = clickUrl || (sessionId ? `dsh-commander://session/${encodeURIComponent(String(sessionId).slice(0, 128))}` : '');
+  const safeUrl = sanitizeClickUrl(candidateUrl);
+  const toastOpenTag = safeUrl
+    ? `<toast launch="${escapeXml(safeUrl)}" activationType="protocol">`
+    : '<toast>';
   const audioTag = silent ? '<audio silent="true"/>' : '';
   const xml = [
-    '<toast>',
+    toastOpenTag,
     '  <visual>',
     '    <binding template="ToastGeneric">',
     `      <text>${safeTitle}</text>`,
@@ -60,8 +83,8 @@ function pruneThrottleMap(now) {
 }
 
 /**
- * Send a non-intrusive Windows Toast notification (never steals window focus or pops a dialog).
- * Runs in a hidden background PowerShell process and never throws or blocks the caller.
+ * Send a non-intrusive cross-platform desktop notification (Windows Toast / macOS osascript / Linux notify-send).
+ * Never interpolates user strings into a shell command, and never throws or blocks the caller.
  */
 export function sendDesktopNotification({
   title,
@@ -70,11 +93,14 @@ export function sendDesktopNotification({
   enabled = true,
   dedupeKey = '',
   force = false,
+  clickUrl = '',
+  sessionId = '',
   logger = null,
 }) {
   if (!enabled) return Promise.resolve({ sent: false, reason: 'disabled' });
-  if (process.platform !== 'win32') {
-    return Promise.resolve({ sent: false, reason: 'non-windows' });
+  const platform = process.platform;
+  if (!['win32', 'darwin', 'linux'].includes(platform)) {
+    return Promise.resolve({ sent: false, reason: 'unsupported-platform' });
   }
 
   const now = Date.now();
@@ -88,22 +114,44 @@ export function sendDesktopNotification({
     pruneThrottleMap(now);
   }
 
-  const { psScript } = buildToastPayload({ title, body, silent });
+  const plainTitle = String(title || 'DSH 指挥中心').slice(0, 100);
+  const plainBody = String(body || '').slice(0, 240);
+
+  let cmd = '';
+  let args = [];
+  let spawnOpts = { stdio: ['ignore', 'ignore', 'pipe'] };
+
+  if (platform === 'win32') {
+    const { psScript } = buildToastPayload({ title: plainTitle, body: plainBody, silent, clickUrl, sessionId });
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    cmd = 'powershell.exe';
+    args = [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-EncodedCommand',
+      encoded,
+    ];
+    spawnOpts.windowsHide = true;
+  } else if (platform === 'darwin') {
+    const soundClause = silent ? '' : ' sound name "default"';
+    cmd = 'osascript';
+    args = [
+      '-e', 'on run argv',
+      '-e', `display notification (item 2 of argv) with title (item 1 of argv)${soundClause}`,
+      '-e', 'end run',
+      plainTitle,
+      plainBody,
+    ];
+  } else {
+    cmd = 'notify-send';
+    args = ['--', plainTitle, plainBody];
+  }
 
   return new Promise((resolve) => {
     try {
-      const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
-      const child = spawn('powershell.exe', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-WindowStyle',
-        'Hidden',
-        '-EncodedCommand',
-        encoded,
-      ], {
-        windowsHide: true,
-        stdio: ['ignore', 'ignore', 'pipe'],
-      });
+      const child = spawn(cmd, args, spawnOpts);
       let errText = '';
       child.stderr?.on('data', (d) => { errText += d.toString('utf8'); });
       const timer = setTimeout(() => {
@@ -112,6 +160,10 @@ export function sendDesktopNotification({
       }, 6000);
       child.on('error', (err) => {
         clearTimeout(timer);
+        if (platform === 'linux' && err?.code === 'ENOENT') {
+          resolve({ sent: false, reason: 'notify-send-missing' });
+          return;
+        }
         logger?.warn?.(`[dsh-commander] toast notify error: ${String(err)}`);
         resolve({ sent: false, reason: String(err) });
       });

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   computeChanges,
   computeUnifiedDiff,
@@ -11,15 +12,20 @@ import {
   getCheckpointsDiskUsage,
   rollbackCheckpoint,
 } from './checkpoint.js';
-import { ModelCircuitBreaker, toModelKey } from './circuit-breaker.js';
+import { ModelCircuitBreaker, RECOVERABLE_UPSTREAM_RE, toModelKey } from './circuit-breaker.js';
 import { sendDesktopNotification } from './notifier.js';
+import { PLUGIN_ID, PLUGIN_VERSION, resolveMcpServerPath } from './store.js';
 import { buildVerifyFailureFollowup, runVerifyCommand } from './verify-gate.js';
 import {
   createIsolatedWorktree,
   isGitWorkingTree,
   listIsolatedWorktrees,
+  loadWorktreeMeta,
+  mergeIsolatedWorktree,
   removeIsolatedWorktree,
 } from './worktree-manager.js';
+
+const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function isTempPath(targetPath) {
   const norm = normalizeWinPath(targetPath);
@@ -84,10 +90,55 @@ const EXT_TO_MIME = Object.freeze({
   '.gif': 'image/gif',
 });
 
-const RECOVERABLE_ERROR_RE =
-  /403|429|500|502|503|504|forbidden|ip_not_allowed|rate[_ -]?limit|quota|insufficient|overloaded|unavailable|timeout|timed out|econnrefused|econnreset|etimedout|fetch failed|permission_error|service_unavailable/i;
-
 const TASK_DONE_MARKER = '[[TASK_DONE]]';
+
+/**
+ * Returns true only when `[[TASK_DONE]]` appears as a standalone line or trailing marker
+ * outside fenced code blocks, inline code spans, and markdown blockquotes.
+ */
+export function hasDoneMarker(text) {
+  if (typeof text !== 'string' || !text.includes(TASK_DONE_MARKER)) return false;
+  const lines = text.split(/\r?\n/);
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen && trimmed.slice(marker.length).trim() === '') {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    if (inFence) continue;
+    if (!trimmed) continue;
+    if (trimmed.startsWith('>')) continue;
+
+    // Strip inline code spans so mentions like `[[TASK_DONE]]` never count as completion
+    const withoutInlineCode = trimmed.replace(/`+[^`]*`+/g, '');
+    if (withoutInlineCode === TASK_DONE_MARKER) return true;
+    if (/\[\[TASK_DONE\]\]\s*$/.test(withoutInlineCode)) {
+      // Avoid matching a quoted example line wrapped in quotes like "[[TASK_DONE]]"
+      const unwrapped = withoutInlineCode.trim();
+      if (!/^["'“「].*["'”」]$/.test(unwrapped)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 const PREMATURE_STOP_RE =
   /是否需要我继续|需要我继续吗|要不要我继续|请确认是否继续|请告知是否继续|确认后我再|等你确认|等待你的确认|回复[“"「]?继续[”"」]?|请输入继续|接下来我可以帮你|下一步我可以|下一阶段我可以|第一阶段已完成|已完成第一步|等待你的指令|等待进一步指令|请指示下一步|需要继续执行吗|是否继续执行|would you like me to continue|shall i proceed|shall i continue|should i continue|let me know if you want me to|please confirm if you want|waiting for your confirmation|ready to proceed\?/i;
@@ -97,7 +148,7 @@ export function detectPrematureStop(assistantText, pendingInput = null) {
     return { premature: true, doneMarker: false, reason: 'input-required' };
   }
   const text = typeof assistantText === 'string' ? assistantText.trim() : '';
-  if (text.includes(TASK_DONE_MARKER)) {
+  if (hasDoneMarker(text)) {
     return { premature: false, doneMarker: true, reason: 'done-marker' };
   }
   if (!text) {
@@ -244,6 +295,8 @@ export class DshAdapter {
     this.logger = logger;
     this.recentSessionErrors = new Map();
     this.activeWaitSessions = new Set();
+    this.activeVerifySessions = new Set();
+    this.budgetGuardInFlight = new Set();
     this.cancelledSessions = new Set();
     this.stalledNotified = new Set();
 
@@ -252,14 +305,16 @@ export class DshAdapter {
 
     // Concurrency & per-workspace serial queue
     this.workspaceLocks = new Map(); // cwdKey -> Promise
-    this.deferredLockReleasers = new Map(); // sessionId -> { release, timer }
+    this.deferredLockReleasers = new Map(); // sessionId -> { release, timer, cwdKey }
     this.activeExecCount = 0;
     this.queuedCount = 0;
     this.globalWaitQueue = [];
+    this._queueSeq = 0;
 
     // SSE real-time session event bus & ring-buffer logs
     this.sessionSubscribers = new Map(); // sessionId -> Set<(event) => void>
     this.globalSubscribers = new Set();
+    this.globalEventSubscribers = new Set(); // subscribeGlobal listeners ({ type: 'live'|'session'|'queue'|'recovery', ... })
     this.sessionLogs = new Map(); // sessionId -> Array<event>
 
     // Worktree tracking
@@ -287,10 +342,56 @@ export class DshAdapter {
       clearInterval(this._watchdogTimer);
       this._watchdogTimer = null;
     }
-    for (const [sid] of this.deferredLockReleasers.entries()) {
+    const waiters = this.globalWaitQueue.splice(0, this.globalWaitQueue.length);
+    this.queuedCount = 0;
+    const disposeErr = Object.assign(new Error('DSH Commander adapter disposed'), { statusCode: 503 });
+    for (const waiter of waiters) {
+      if (typeof waiter?.reject === 'function') {
+        try { waiter.reject(disposeErr); } catch { /* ignore */ }
+      } else if (typeof waiter === 'function') {
+        try { waiter(); } catch { /* ignore */ }
+      }
+    }
+    for (const [sid] of [...this.deferredLockReleasers.entries()]) {
       this.releaseDeferredLock(sid);
     }
+    this.deferredLockReleasers.clear();
+    this.workspaceLocks.clear();
+    this.sessionSubscribers.clear();
+    this.globalSubscribers.clear();
+    this.globalEventSubscribers.clear();
+    this.sessionLogs.clear();
+    this.cancelledSessions.clear();
+    this.stalledNotified.clear();
+    this.budgetGuardInFlight.clear();
+    this.activeWaitSessions.clear();
+    this.activeVerifySessions.clear();
+    this.recentSessionErrors.clear();
     this.store.flush();
+  }
+
+  isSessionManaged(sessionId) {
+    if (!sessionId) return false;
+    return this.activeWaitSessions.has(sessionId) || this.activeVerifySessions.has(sessionId);
+  }
+
+  emitGlobalEvent(event) {
+    if (!event || typeof event !== 'object') return;
+    const payload = {
+      time: event.time || new Date().toISOString(),
+      ...event,
+    };
+    for (const fn of this.globalEventSubscribers) {
+      try { fn(payload); } catch { /* ignore */ }
+    }
+  }
+
+  subscribeGlobal(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this.globalEventSubscribers.add(listener);
+    return () => {
+      this.globalEventSubscribers.delete(listener);
+    };
   }
 
   cleanupSessionMemory(sessionId) {
@@ -341,6 +442,11 @@ export class DshAdapter {
     for (const fn of this.globalSubscribers) {
       try { fn(payload); } catch { /* ignore */ }
     }
+    this.emitGlobalEvent({
+      type: 'session',
+      sessionId,
+      event: payload,
+    });
   }
 
   subscribeSessionEvents(sessionId, listener, { replay = 20 } = {}) {
@@ -381,6 +487,9 @@ export class DshAdapter {
     this.emitSessionEvent(sessionId, { type: 'status', status: nextStatus });
     if (nextStatus !== 'running') {
       this.releaseDeferredLock(sessionId);
+      if (!this.isSessionManaged(sessionId)) {
+        this.store.clearTaskActive?.(sessionId);
+      }
     }
   }
 
@@ -454,6 +563,7 @@ export class DshAdapter {
     return {
       activeTasks: this.activeExecCount,
       queuedTasks: this.queuedCount,
+      queuePaused: Boolean(this.store.config.queuePaused),
       maxConcurrentTasks: this.store.config.maxConcurrentTasks || 3,
       workspaceSerialLock: this.store.config.workspaceSerialLock !== false,
       lockedWorkspaces: this.workspaceLocks.size,
@@ -461,14 +571,42 @@ export class DshAdapter {
     };
   }
 
-  holdDeferredLock(sessionId, releaseFn) {
+  _sortGlobalWaitQueue() {
+    this.globalWaitQueue.sort((a, b) => {
+      const pa = Number(a?.priority) || 0;
+      const pb = Number(b?.priority) || 0;
+      if (pb !== pa) return pb - pa;
+      return (a?.seq || 0) - (b?.seq || 0);
+    });
+  }
+
+  _drainGlobalWaitQueue() {
+    const maxConc = Math.max(1, Math.min(6, Number(this.store.config.maxConcurrentTasks) || 3));
+    const paused = Boolean(this.store.config.queuePaused);
+    if (this.globalWaitQueue.length === 0) return;
+    this._sortGlobalWaitQueue();
+    let slotsLeft = Math.max(0, maxConc - this.activeExecCount);
+    while (slotsLeft > 0 && this.globalWaitQueue.length > 0) {
+      const idx = paused
+        ? this.globalWaitQueue.findIndex((w) => w?.bypassPause)
+        : 0;
+      if (idx < 0) break;
+      const waiter = this.globalWaitQueue.splice(idx, 1)[0];
+      if (!waiter) break;
+      slotsLeft -= 1;
+      if (typeof waiter.resolve === 'function') waiter.resolve();
+      else if (typeof waiter === 'function') waiter();
+    }
+  }
+
+  holdDeferredLock(sessionId, releaseFn, { cwdKey = '' } = {}) {
     if (!sessionId || typeof releaseFn !== 'function') return;
     this.releaseDeferredLock(sessionId);
     const timer = setTimeout(() => {
       this.releaseDeferredLock(sessionId);
     }, DEFERRED_LOCK_MAX_MS);
     timer.unref?.();
-    this.deferredLockReleasers.set(sessionId, { release: releaseFn, timer });
+    this.deferredLockReleasers.set(sessionId, { release: releaseFn, timer, cwdKey });
   }
 
   releaseDeferredLock(sessionId) {
@@ -482,31 +620,84 @@ export class DshAdapter {
   /**
    * Acquires global concurrency slot + per-workspace serial lock (when enabled).
    * If `fn` returns a running session without waiting (`wait: false` or `wait-timeout`),
-   * the per-workspace lock stays held until the session goes idle (or safety timeout)
-   * so another dispatch to the same directory cannot overwrite files mid-turn.
+   * BOTH the global concurrency slot (`activeExecCount`) and the per-workspace lock
+   * stay held until the session goes idle (or safety timeout).
+   * If `sessionId` already holds a deferred lock on the same `cwdKey`, bypasses waiting
+   * on itself to prevent self-deadlock on follow-up dispatches.
    */
-  async withExecutionSlot(cwdKey, fn) {
+  async withExecutionSlot(cwdKey, fn, { sessionId = '', priority = 0, bypassPause = false } = {}) {
+    // Bypass self-deadlock when targeting a session that already holds its deferred lock
+    if (sessionId) {
+      const existingLock = this.deferredLockReleasers.get(sessionId);
+      if (existingLock && (!cwdKey || !existingLock.cwdKey || existingLock.cwdKey === cwdKey)) {
+        return await fn();
+      }
+    }
+
     const maxConc = Math.max(1, Math.min(6, Number(this.store.config.maxConcurrentTasks) || 3));
     const useWsLock = this.store.config.workspaceSerialLock !== false && Boolean(cwdKey);
 
-    const runWithGlobal = async () => {
-      if (this.activeExecCount >= maxConc) {
+    const runWithGlobal = async (releaseWsFn = null) => {
+      const mustWait = this.activeExecCount >= maxConc || (Boolean(this.store.config.queuePaused) && !bypassPause);
+      if (mustWait) {
         this.queuedCount += 1;
-        await new Promise((resolve) => this.globalWaitQueue.push(resolve));
-        this.queuedCount = Math.max(0, this.queuedCount - 1);
+        this.emitGlobalEvent({ type: 'queue', action: 'enqueued', sessionId, cwdKey, priority, queuedTasks: this.queuedCount });
+        try {
+          await new Promise((resolve, reject) => {
+            this.globalWaitQueue.push({
+              resolve,
+              reject,
+              priority: Number(priority) || 0,
+              seq: ++this._queueSeq,
+              cwdKey,
+              sessionId,
+              enqueuedAt: new Date().toISOString(),
+              bypassPause: Boolean(bypassPause),
+            });
+            this._sortGlobalWaitQueue();
+          });
+        } finally {
+          this.queuedCount = Math.max(0, this.queuedCount - 1);
+          this.emitGlobalEvent({ type: 'queue', action: 'dequeued', sessionId, cwdKey, queuedTasks: this.queuedCount });
+        }
       }
+
       this.activeExecCount += 1;
-      try {
-        return await fn();
-      } finally {
+      let globalReleased = false;
+      const releaseGlobal = () => {
+        if (globalReleased) return;
+        globalReleased = true;
         this.activeExecCount = Math.max(0, this.activeExecCount - 1);
-        const next = this.globalWaitQueue.shift();
-        if (next) next();
+        this._drainGlobalWaitQueue();
+      };
+
+      const releaseBoth = () => {
+        try { releaseGlobal(); } finally {
+          if (typeof releaseWsFn === 'function') releaseWsFn();
+        }
+      };
+
+      let handedOffToDeferred = false;
+      try {
+        const result = await fn();
+        if (result && result.status === 'running' && result.sessionId) {
+          // If the same session already holds a deferred lock, don't clobber it
+          if (!this.deferredLockReleasers.has(result.sessionId)) {
+            this.holdDeferredLock(result.sessionId, releaseBoth, { cwdKey });
+            handedOffToDeferred = true;
+          }
+        }
+        return result;
+      } finally {
+        if (!handedOffToDeferred) {
+          releaseGlobal();
+          if (typeof releaseWsFn === 'function') releaseWsFn();
+        }
       }
     };
 
     if (!useWsLock) {
-      return await runWithGlobal();
+      return await runWithGlobal(null);
     }
 
     const hadPrior = this.workspaceLocks.has(cwdKey);
@@ -535,19 +726,11 @@ export class DshAdapter {
       }
     }
 
-    let keepLockedSessionId = '';
     try {
-      const result = await runWithGlobal();
-      if (result && result.status === 'running' && result.sessionId) {
-        keepLockedSessionId = result.sessionId;
-      }
-      return result;
-    } finally {
-      if (keepLockedSessionId) {
-        this.holdDeferredLock(keepLockedSessionId, releaseWs);
-      } else {
-        releaseWs();
-      }
+      return await runWithGlobal(releaseWs);
+    } catch (err) {
+      releaseWs();
+      throw err;
     }
   }
 
@@ -1032,26 +1215,35 @@ export class DshAdapter {
   }
 
   async enforceBudgetIfNeeded(sessionId) {
+    if (this.budgetGuardInFlight.has(sessionId)) {
+      return { tripped: false, reason: '' };
+    }
     const check = this.evaluateBudget(sessionId);
     if (!check.tripped) return check;
     const task = this.store.getTask(sessionId);
     if (task?.budgetTripped) return check;
+    this.budgetGuardInFlight.add(sessionId);
     try {
-      await this.cancelSession(sessionId);
-    } catch {
-      // ignore if already idle
+      try {
+        await this.cancelSession(sessionId);
+      } catch {
+        // ignore if already idle
+      }
+      this.store.upsertTask({
+        sessionId,
+        status: 'budget-tripped',
+        budgetTripped: true,
+        budgetTripReason: check.reason,
+        lastError: `触发防烧额度熔断：${check.reason}`,
+      });
+      this.store.clearTaskActive?.(sessionId);
+      this.store.recordMetric({ budgetTripped: 1, failed: 1, immediate: true });
+      this.emitSessionEvent(sessionId, { type: 'budget-tripped', summary: check.reason });
+      this.notify('DSH 指挥中心 · 触发预算熔断', `任务「${task?.title || sessionId}」已自动暂停：${check.reason}`, `budget:${sessionId}`);
+      return check;
+    } finally {
+      this.budgetGuardInFlight.delete(sessionId);
     }
-    this.store.upsertTask({
-      sessionId,
-      status: 'budget-tripped',
-      budgetTripped: true,
-      budgetTripReason: check.reason,
-      lastError: `触发防烧额度熔断：${check.reason}`,
-    });
-    this.store.recordMetric({ budgetTripped: 1, failed: 1, immediate: true });
-    this.emitSessionEvent(sessionId, { type: 'budget-tripped', summary: check.reason });
-    this.notify('DSH 指挥中心 · 触发预算熔断', `任务「${task?.title || sessionId}」已自动暂停：${check.reason}`, `budget:${sessionId}`);
-    return check;
   }
 
   async readSessionState(sessionId) {
@@ -1155,7 +1347,7 @@ export class DshAdapter {
     const records = rawWaitRes?.output?.records ?? rawWaitRes?.messages ?? rawWaitRes?.records ?? [];
     let primaryText = summarizeAssistantRecords(records);
 
-    if (primaryText && !isOnlyToolErrorText(primaryText) && primaryText.includes(TASK_DONE_MARKER)) {
+    if (primaryText && !isOnlyToolErrorText(primaryText) && hasDoneMarker(primaryText)) {
       return { text: primaryText, count: Array.isArray(records) ? records.length : 1 };
     }
 
@@ -1201,11 +1393,11 @@ export class DshAdapter {
 
     let bestText = primaryText;
     if (observedText) {
-      if (!bestText || isOnlyToolErrorText(bestText) || observedText.includes(TASK_DONE_MARKER) || observedText.length > bestText.length) {
+      if (!bestText || isOnlyToolErrorText(bestText) || hasDoneMarker(observedText) || observedText.length > bestText.length) {
         bestText = observedText;
       }
     }
-    if (liveDoneSeen && (!bestText || !bestText.includes(TASK_DONE_MARKER))) {
+    if (liveDoneSeen && (!bestText || !hasDoneMarker(bestText))) {
       bestText = bestText ? `${bestText}\n\n${TASK_DONE_MARKER}` : (task?.lastAssistantText || TASK_DONE_MARKER);
     }
 
@@ -1229,38 +1421,62 @@ export class DshAdapter {
 
     const preparedTasks = rawTasks.map((item, index) => {
       const mergedItem = { ...item, wait: item.wait ?? wait };
-      if (isolateWorktree && mergedItem.cwd && isGitWorkingTree(mergedItem.cwd)) {
-        try {
-          const wt = createIsolatedWorktree(mergedItem.cwd, {
-            stateDir: this.store.stateDir,
-            label: mergedItem.title || `batch-${index + 1}`,
-          });
-          this.worktrees.set(wt.id, wt);
-          createdWorktrees.push(wt);
-          return {
-            index,
-            item: { ...mergedItem, cwd: wt.taskCwd },
-            worktree: wt,
-          };
-        } catch (err) {
-          return {
-            index,
-            item: mergedItem,
-            worktree: null,
-            worktreeError: err instanceof Error ? err.message : String(err),
-          };
-        }
+      if (!isolateWorktree) {
+        return { index, item: mergedItem, worktree: null, isolated: false, fallbackReason: '' };
       }
-      return { index, item: mergedItem, worktree: null };
+      if (!mergedItem.cwd) {
+        return { index, item: mergedItem, worktree: null, isolated: false, fallbackReason: 'missing-cwd' };
+      }
+      if (!isGitWorkingTree(mergedItem.cwd)) {
+        return { index, item: mergedItem, worktree: null, isolated: false, fallbackReason: 'not-a-git-repository' };
+      }
+      let wt = null;
+      try {
+        wt = createIsolatedWorktree(mergedItem.cwd, {
+          stateDir: this.store.stateDir,
+          label: mergedItem.title || `batch-${index + 1}`,
+        });
+        this.worktrees.set(wt.id, wt);
+        this.store.saveWorktreeMeta?.(wt);
+        createdWorktrees.push(wt);
+        return {
+          index,
+          item: { ...mergedItem, cwd: wt.taskCwd },
+          worktree: wt,
+          isolated: true,
+          fallbackReason: '',
+        };
+      } catch (err) {
+        if (wt?.worktreeRoot || wt?.id) {
+          try {
+            removeIsolatedWorktree(wt, { deleteBranch: true, stateDir: this.store.stateDir });
+          } catch { /* ignore cleanup error */ }
+          if (wt.id) {
+            this.worktrees.delete(wt.id);
+            this.store.removeWorktreeMeta?.(wt.id);
+          }
+        }
+        const reason = err instanceof Error ? err.message : String(err);
+        return {
+          index,
+          item: mergedItem,
+          worktree: null,
+          isolated: false,
+          fallbackReason: reason,
+          worktreeError: reason,
+        };
+      }
     });
 
     const settled = await Promise.all(
-      preparedTasks.map(async ({ index, item, worktree, worktreeError }) => {
+      preparedTasks.map(async ({ index, item, worktree, isolated, fallbackReason, worktreeError }) => {
         try {
           const res = await this.dispatchTask(item);
           return {
             index,
             ok: true,
+            isolated: Boolean(isolated),
+            ...(fallbackReason ? { fallbackReason } : {}),
             ...(worktree ? { worktree } : {}),
             ...(worktreeError ? { worktreeError } : {}),
             ...res,
@@ -1269,6 +1485,8 @@ export class DshAdapter {
           return {
             index,
             ok: false,
+            isolated: Boolean(isolated),
+            ...(fallbackReason ? { fallbackReason } : {}),
             title: item?.title || `task-${index + 1}`,
             ...(worktree ? { worktree } : {}),
             error: err instanceof Error ? err.message : String(err),
@@ -1289,29 +1507,365 @@ export class DshAdapter {
     };
   }
 
-  listWorktrees() {
-    const diskList = listIsolatedWorktrees(this.store.stateDir);
-    return diskList.map((d) => ({
-      ...d,
-      ...(this.worktrees.get(d.id) || {}),
-    }));
-  }
-
-  cleanupWorktree({ id, worktreeRoot, gitRoot, branchName, deleteBranch = false } = {}) {
+  _resolveWorktreeInfo({ id, worktreeRoot, gitRoot, branchName } = {}) {
     let info = id ? this.worktrees.get(id) : null;
+    if (!info && id) {
+      info = this.store.getWorktreeMeta?.(id) || loadWorktreeMeta(this.store.stateDir, id) || null;
+    }
     if (!info && worktreeRoot) {
-      info = { worktreeRoot, gitRoot, branchName };
+      info = { id: id || '', worktreeRoot, gitRoot, branchName };
     }
     if (!info && id) {
       const found = this.listWorktrees().find((w) => w.id === id);
       if (found) info = found;
     }
+    return info || null;
+  }
+
+  listWorktrees() {
+    const map = new Map();
+    const metas = typeof this.store.listWorktreeMetas === 'function' ? this.store.listWorktreeMetas() : [];
+    for (const m of metas) {
+      if (m?.id) map.set(m.id, { ...m, hasMeta: true });
+    }
+    const diskList = listIsolatedWorktrees(this.store.stateDir);
+    for (const d of diskList) {
+      map.set(d.id, {
+        ...(map.get(d.id) || {}),
+        ...d,
+        ...(this.worktrees.get(d.id) || {}),
+      });
+    }
+    for (const [id, mem] of this.worktrees.entries()) {
+      if (!map.has(id)) {
+        map.set(id, { ...mem });
+      }
+    }
+    return [...map.values()];
+  }
+
+  mergeWorktree({
+    id,
+    worktreeRoot,
+    gitRoot,
+    branchName,
+    targetBranch = '',
+    dryRun = false,
+    autoCommit = false,
+    autoCommitMessage = '',
+    cleanup = false,
+    deleteBranch = false,
+  } = {}) {
+    const info = this._resolveWorktreeInfo({ id, worktreeRoot, gitRoot, branchName });
     if (!info) {
       throw Object.assign(new Error('Worktree not found; provide id or worktreeRoot'), { statusCode: 404 });
     }
-    const res = removeIsolatedWorktree(info, { deleteBranch: Boolean(deleteBranch) });
-    if (info.id) this.worktrees.delete(info.id);
+    const res = mergeIsolatedWorktree(info, {
+      targetBranch,
+      dryRun: Boolean(dryRun),
+      autoCommit: Boolean(autoCommit),
+      autoCommitMessage,
+      cleanup: Boolean(cleanup),
+      deleteBranch: Boolean(deleteBranch),
+      stateDir: this.store.stateDir,
+    });
+    if (res?.ok && cleanup && info.id) {
+      this.worktrees.delete(info.id);
+      this.store.removeWorktreeMeta?.(info.id);
+    }
     return res;
+  }
+
+  cleanupWorktree({ id, worktreeRoot, gitRoot, branchName, deleteBranch = false } = {}) {
+    const info = this._resolveWorktreeInfo({ id, worktreeRoot, gitRoot, branchName });
+    if (!info) {
+      throw Object.assign(new Error('Worktree not found; provide id or worktreeRoot'), { statusCode: 404 });
+    }
+    const res = removeIsolatedWorktree(info, {
+      deleteBranch: Boolean(deleteBranch),
+      stateDir: this.store.stateDir,
+    });
+    if (info.id) {
+      this.worktrees.delete(info.id);
+      this.store.removeWorktreeMeta?.(info.id);
+    }
+    return res;
+  }
+
+  getQueueStatus() {
+    return {
+      paused: Boolean(this.store.config.queuePaused),
+      activeTasks: this.activeExecCount,
+      queuedTasks: this.queuedCount,
+      maxConcurrentTasks: this.store.config.maxConcurrentTasks || 3,
+      workspaceSerialLock: this.store.config.workspaceSerialLock !== false,
+      lockedWorkspaces: this.workspaceLocks.size,
+      heldBackgroundLocks: this.deferredLockReleasers.size,
+      pending: this.globalWaitQueue.map((w, index) => ({
+        index,
+        sessionId: w?.sessionId || '',
+        cwdKey: w?.cwdKey || '',
+        priority: Number(w?.priority) || 0,
+        enqueuedAt: w?.enqueuedAt || '',
+        bypassPause: Boolean(w?.bypassPause),
+      })),
+    };
+  }
+
+  pauseQueue() {
+    this.store.saveConfig({ queuePaused: true });
+    const status = this.getQueueStatus();
+    this.emitGlobalEvent({ type: 'queue', action: 'paused', queue: status });
+    return status;
+  }
+
+  resumeQueue() {
+    this.store.saveConfig({ queuePaused: false });
+    this._drainGlobalWaitQueue();
+    const status = this.getQueueStatus();
+    this.emitGlobalEvent({ type: 'queue', action: 'resumed', queue: status });
+    return status;
+  }
+
+  setTaskPriority(sessionId, priority) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) {
+      throw Object.assign(new Error('sessionId is required'), { statusCode: 400 });
+    }
+    const num = Number(priority);
+    if (!Number.isFinite(num)) {
+      throw Object.assign(new Error('priority must be a finite number'), { statusCode: 400 });
+    }
+    const clamped = Math.max(-10, Math.min(10, Math.round(num)));
+    let updatedWaiters = 0;
+    for (const waiter of this.globalWaitQueue) {
+      if (waiter && waiter.sessionId === sid) {
+        waiter.priority = clamped;
+        updatedWaiters += 1;
+      }
+    }
+    if (updatedWaiters > 0) {
+      this._sortGlobalWaitQueue();
+    }
+    if (this.store.getTask(sid)) {
+      if (typeof this.store.patchTaskInPlace === 'function') {
+        this.store.patchTaskInPlace(sid, { priority: clamped });
+      } else {
+        this.store.upsertTask({ sessionId: sid, priority: clamped });
+      }
+    }
+    const queue = this.getQueueStatus();
+    this.emitGlobalEvent({ type: 'queue', action: 'priority', sessionId: sid, priority: clamped, queue });
+    return { sessionId: sid, priority: clamped, updatedWaiters, queue };
+  }
+
+  getCrashRecovery() {
+    const raw = typeof this.store.getCrashRecoveryCandidates === 'function'
+      ? this.store.getCrashRecoveryCandidates()
+      : [];
+    const { agents } = this.getServices();
+    return raw.filter((item) => {
+      if (!item?.sessionId) return false;
+      if (this.isSessionManaged(item.sessionId)) return false;
+      const agent = agents?.get?.(item.sessionId);
+      if (agent?.status === 'running') return false;
+      return true;
+    });
+  }
+
+  dismissCrashRecovery(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) {
+      throw Object.assign(new Error('sessionId is required'), { statusCode: 400 });
+    }
+    const dismissed = Boolean(this.store.clearTaskActive?.(sid));
+    const candidates = this.getCrashRecovery();
+    this.emitGlobalEvent({ type: 'recovery', action: 'dismissed', sessionId: sid, candidates });
+    return { sessionId: sid, dismissed, candidates };
+  }
+
+  async resumeCrashedTask(sessionId) {
+    const sid = String(sessionId || '').trim();
+    if (!sid) {
+      throw Object.assign(new Error('sessionId is required'), { statusCode: 400 });
+    }
+    const candidate = this.getCrashRecovery().find((c) => c.sessionId === sid);
+    const task = this.store.getTask(sid);
+    if (!candidate && !task) {
+      throw Object.assign(new Error(`No crash recovery candidate found for session "${sid}"`), { statusCode: 404 });
+    }
+    const resumePrompt = '【指挥中心崩溃恢复】检测到上一轮任务在服务重启/异常中断前尚未结束。请先检查当前工作区改动与已有进展，然后直接继续完成剩余任务并执行必要验证；完成后在末尾附上 [[TASK_DONE]]。';
+    const result = await this.dispatchTask({
+      sessionId: sid,
+      prompt: resumePrompt,
+      verifyCommand: candidate?.verifyCommand || task?.verifyCommand || undefined,
+      wait: false,
+      bypassPause: true,
+    });
+    this.emitGlobalEvent({ type: 'recovery', action: 'resumed', sessionId: sid });
+    return { sessionId: sid, resumed: true, result };
+  }
+
+  listTemplates() {
+    return typeof this.store.listTemplates === 'function' ? this.store.listTemplates() : [];
+  }
+
+  upsertTemplate(tpl) {
+    if (typeof this.store.upsertTemplate !== 'function') {
+      throw Object.assign(new Error('Templates storage is unavailable'), { statusCode: 503 });
+    }
+    const saved = this.store.upsertTemplate(tpl);
+    if (!saved) {
+      throw Object.assign(new Error('Invalid template payload; name/id/promptPrefix required'), { statusCode: 400 });
+    }
+    return { template: saved, templates: this.listTemplates() };
+  }
+
+  deleteTemplate(id) {
+    const targetId = String(id || '').trim();
+    if (!targetId) {
+      throw Object.assign(new Error('template id is required'), { statusCode: 400 });
+    }
+    const deleted = typeof this.store.deleteTemplate === 'function'
+      ? this.store.deleteTemplate(targetId)
+      : false;
+    return { id: targetId, deleted, templates: this.listTemplates() };
+  }
+
+  exportStatsReport(format = 'json') {
+    if (typeof this.store.exportReport === 'function') {
+      return this.store.exportReport(format);
+    }
+    return JSON.stringify({ exportedAt: new Date().toISOString(), ...this.store.getStatsSummary() }, null, 2);
+  }
+
+  getPluginUpdateStatus() {
+    let diskVersion = PLUGIN_VERSION;
+    let readError = '';
+    try {
+      const pkgPath = path.join(PLUGIN_ROOT_DIR, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+          diskVersion = parsed.version.trim();
+        }
+      }
+    } catch (err) {
+      readError = err instanceof Error ? err.message : String(err);
+    }
+    const runningTaskIds = new Set();
+    for (const t of this.store.tasks || []) {
+      if (t?.status === 'running' && t.sessionId) runningTaskIds.add(t.sessionId);
+    }
+    for (const sid of this.activeWaitSessions) runningTaskIds.add(sid);
+    for (const sid of this.activeVerifySessions) runningTaskIds.add(sid);
+    const runningTasks = Math.max(runningTaskIds.size, this.activeExecCount);
+    return {
+      plugin: PLUGIN_ID,
+      runningVersion: PLUGIN_VERSION,
+      diskVersion,
+      updateAvailable: Boolean(diskVersion && diskVersion !== PLUGIN_VERSION),
+      runningTasks,
+      safeToRestart: runningTasks === 0,
+      ...(readError ? { readError } : {}),
+    };
+  }
+
+  async bulkDeleteSessions(sessionIds = []) {
+    if (!Array.isArray(sessionIds) || sessionIds.length === 0) {
+      throw Object.assign(new Error('sessionIds must be a non-empty array'), { statusCode: 400 });
+    }
+    const { sessionController } = this.getServices();
+    if (!sessionController || typeof sessionController.delete !== 'function') {
+      throw Object.assign(new Error('DSH sessionController.delete is unavailable'), { statusCode: 503 });
+    }
+    const uniqueIds = [...new Set(sessionIds.map((s) => String(s || '').trim()).filter(Boolean))];
+    const deletedIds = [];
+    const failed = [];
+    for (const sid of uniqueIds) {
+      this.cancelledSessions.add(sid);
+      try {
+        await sessionController.delete({ sessionId: sid });
+        this.store.deleteTask(sid);
+        this.store.clearTaskActive?.(sid);
+        deleteCheckpoint(sid, this.store.checkpointsDir);
+        this.cleanupSessionMemory(sid);
+        deletedIds.push(sid);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/not found|does not exist|missing|404/i.test(msg)) {
+          this.store.deleteTask(sid);
+          this.store.clearTaskActive?.(sid);
+          deleteCheckpoint(sid, this.store.checkpointsDir);
+          this.cleanupSessionMemory(sid);
+          deletedIds.push(sid);
+        } else {
+          failed.push({ sessionId: sid, error: msg });
+        }
+      }
+    }
+    return {
+      requestedCount: uniqueIds.length,
+      deletedCount: deletedIds.length,
+      failedCount: failed.length,
+      deletedIds,
+      failed,
+    };
+  }
+
+  async getLiveState() {
+    const tasks = await this.listTasksWithLiveStatus();
+    return {
+      ok: true,
+      plugin: PLUGIN_ID,
+      version: PLUGIN_VERSION,
+      config: this.store.config,
+      effectiveModel: this.resolveEffectiveModel(),
+      dshDefaultModel: this.getDshDefaultModel(),
+      modelHealth: this.getModelHealth(),
+      checkpoints: this.getCheckpointsStatus(),
+      worktrees: this.listWorktrees(),
+      queue: this.getQueueStatus(),
+      crashRecovery: this.getCrashRecovery(),
+      updateStatus: this.getPluginUpdateStatus(),
+      templates: this.listTemplates(),
+      tasks,
+      stats: this.store.getStatsSummary(),
+      concurrency: this.getConcurrencyStatus(),
+      mcpServerPath: resolveMcpServerPath(),
+    };
+  }
+
+  async getState() {
+    const [models, live] = await Promise.all([
+      this.listModels(),
+      this.getLiveState(),
+    ]);
+    return {
+      ...live,
+      catalog: models.catalog,
+      workspaces: this.listWorkspaces(),
+      permissionPresets: this.listPermissionPresets(),
+      capabilities: this.capabilities(),
+    };
+  }
+
+  async getStatusSummary() {
+    const tasks = await this.listTasksWithLiveStatus();
+    return {
+      ok: true,
+      plugin: PLUGIN_ID,
+      version: PLUGIN_VERSION,
+      runningTasks: tasks.filter((t) => t.status === 'running').length,
+      pendingApprovalTasks: tasks.filter((t) => t.status === 'input-required').length,
+      stalledTasks: tasks.filter((t) => t.isStalled).length,
+      queue: this.getQueueStatus(),
+      crashRecovery: this.getCrashRecovery(),
+      updateStatus: this.getPluginUpdateStatus(),
+      worktrees: this.listWorktrees(),
+      templates: this.listTemplates(),
+      concurrency: this.getConcurrencyStatus(),
+    };
   }
 
   async dispatchTask(params, externalSignal = null) {
@@ -1323,20 +1877,42 @@ export class DshAdapter {
       throw Object.assign(new Error('DSH sessionController service is unavailable'), { statusCode: 503 });
     }
 
-    const promptText = typeof params.prompt === 'string' ? params.prompt.trim() : '';
+    let resolvedParams = { ...params };
+    let promptText = typeof resolvedParams.prompt === 'string' ? resolvedParams.prompt.trim() : '';
     if (!promptText) {
       throw Object.assign(new Error('prompt must be a non-empty string'), { statusCode: 400 });
     }
 
+    if (resolvedParams.templateId && typeof resolvedParams.templateId === 'string') {
+      const tpl = this.listTemplates().find((t) => t.id === resolvedParams.templateId.trim());
+      if (tpl) {
+        if (tpl.promptPrefix && !promptText.startsWith(tpl.promptPrefix.trim())) {
+          promptText = `${tpl.promptPrefix.trim()}\n\n${promptText}`;
+        }
+        if (!resolvedParams.role && tpl.role) {
+          resolvedParams.role = tpl.role;
+        }
+        if (resolvedParams.verifyCommand === undefined && tpl.verifyCommand) {
+          resolvedParams.verifyCommand = tpl.verifyCommand;
+        }
+        if (resolvedParams.priority === undefined && Number.isFinite(Number(tpl.priority))) {
+          resolvedParams.priority = Number(tpl.priority);
+        }
+        if (!resolvedParams.permissionPreset && tpl.permissionPreset) {
+          resolvedParams.permissionPreset = tpl.permissionPreset;
+        }
+      }
+    }
+
     // Resolve cwd up-front (including default workspace fallback) so serial lock ALWAYS protects same folder
     let lockCwdKey = '';
-    if (params.cwd) {
-      lockCwdKey = normalizeWinPath(params.cwd);
-    } else if (params.sessionId) {
-      const t = this.store.getTask(params.sessionId);
+    if (resolvedParams.cwd) {
+      lockCwdKey = normalizeWinPath(resolvedParams.cwd);
+    } else if (resolvedParams.sessionId) {
+      const t = this.store.getTask(resolvedParams.sessionId);
       if (t?.cwd) lockCwdKey = normalizeWinPath(t.cwd);
-    } else if (params.workspaceId) {
-      const ws = this.listWorkspaces().find((w) => w.id === params.workspaceId);
+    } else if (resolvedParams.workspaceId) {
+      const ws = this.listWorkspaces().find((w) => w.id === resolvedParams.workspaceId);
       if (ws?.path) lockCwdKey = normalizeWinPath(ws.path);
     } else {
       const defWs = this.store.config.defaultWorkspaceId
@@ -1345,7 +1921,16 @@ export class DshAdapter {
       if (defWs?.path) lockCwdKey = normalizeWinPath(defWs.path);
     }
 
-    return await this.withExecutionSlot(lockCwdKey, () => this._dispatchTaskLocked(params, promptText, externalSignal));
+    const priority = Number.isFinite(Number(resolvedParams.priority))
+      ? Math.max(-10, Math.min(10, Math.round(Number(resolvedParams.priority))))
+      : 0;
+    const targetSessionId = typeof resolvedParams.sessionId === 'string' ? resolvedParams.sessionId.trim() : '';
+
+    return await this.withExecutionSlot(
+      lockCwdKey,
+      () => this._dispatchTaskLocked(resolvedParams, promptText, externalSignal),
+      { sessionId: targetSessionId, priority, bypassPause: Boolean(resolvedParams.bypassPause) },
+    );
   }
 
   async _dispatchTaskLocked(params, promptText, externalSignal = null) {
@@ -1504,12 +2089,20 @@ export class DshAdapter {
 
     if (createdNew) {
       const mKey = toModelKey(candidateChain[0]);
-      this.store.recordMetric({ dispatches: 1, modelKey: mKey });
+      this.store.recordMetric({
+        dispatches: 1,
+        modelKey: mKey,
+        projectKey: workspaceMeta.cwd || workspaceMeta.workspaceId || resolvedTitle || '',
+      });
     }
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const candidate = candidateChain[attempt] || null;
       const candKey = toModelKey(candidate);
+      if (!modelOverride && candKey && !this.circuitBreaker.acquireProbe(candKey) && attempt + 1 < maxAttempts) {
+        this.logger?.info?.(`[dsh-commander] skipping model ${candKey} (open/probe-in-flight), trying next candidate`);
+        continue;
+      }
       if (candidate && (createdNew || modelOverride || roleToUse || attempt > 0)) {
         try {
           appliedModel = await this.applyModelToSession(sessionId, candidate);
@@ -1585,7 +2178,7 @@ export class DshAdapter {
         permissionPreset: appliedPreset || existingTask?.permissionPreset || '',
         verifyCommand,
         verifyTimeoutSec: effectiveVerifyTimeoutSec,
-        verifyBounces: 0,
+        verifyBounces: createdNew ? 0 : (existingTask?.verifyBounces || 0),
         status: 'running',
         startedAt: createdNew && attempt === 0 ? nowIso : (existingTask?.startedAt || nowIso),
         lastActivityAt: nowIso,
@@ -1600,6 +2193,16 @@ export class DshAdapter {
         doneMarkerSeen: false,
         lastDoneMarkerSeq: 0,
         lastError: '',
+      });
+
+      this.store.markTaskActive?.(sessionId, {
+        title: resolvedTitle || existingTask?.title || promptText.slice(0, 60),
+        cwd: workspaceMeta.cwd || existingTask?.cwd || '',
+        workspaceId: workspaceMeta.workspaceId ?? existingTask?.workspaceId ?? '',
+        verifyCommand,
+        model: appliedModel || stateBefore.model || candidate,
+        status: 'running',
+        lastPrompt: promptText.slice(0, 300),
       });
 
       this.emitSessionEvent(sessionId, {
@@ -1628,7 +2231,7 @@ export class DshAdapter {
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         this.circuitBreaker.recordFailure(candKey, errMsg, this.store.config.modelCooldownSec ?? 240);
-        if (attempt + 1 < maxAttempts && RECOVERABLE_ERROR_RE.test(errMsg)) {
+        if (attempt + 1 < maxAttempts && RECOVERABLE_UPSTREAM_RE.test(errMsg)) {
           fallbackHistory.push({
             attempt: attempt + 1,
             model: candKey || 'default',
@@ -1687,7 +2290,7 @@ export class DshAdapter {
       const noUsableReply = !finalWaitResult.assistantText || isOnlyToolErrorText(finalWaitResult.assistantText);
       if (attempt + 1 < maxAttempts && finalWaitResult.status === 'idle' && noUsableReply && !finalWaitResult.budgetTripped) {
         const turnErr = await this.inspectTurnErrorAfterSeq(sessionId, lastAfterSeq);
-        if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
+        if (turnErr && RECOVERABLE_UPSTREAM_RE.test(turnErr)) {
           this.circuitBreaker.recordFailure(candKey, turnErr, this.store.config.modelCooldownSec ?? 240);
           fallbackHistory.push({
             attempt: attempt + 1,
@@ -1903,7 +2506,8 @@ export class DshAdapter {
     let stoppedEarly = false;
     let stopReason = 'settled';
     let verifyResult = null;
-    let verifyAttempt = existing?.verifyBounces || 0;
+    let verifyRuns = 0;
+    let verifyBounces = existing?.verifyBounces || 0;
     let budgetTripped = false;
     let budgetTripReason = '';
 
@@ -2002,7 +2606,7 @@ export class DshAdapter {
         // Don't auto-continue if turn actually failed with recoverable provider error (let fallback handle)
         const noUsableReply = !assistantText || isOnlyToolErrorText(assistantText);
         const turnErr = noUsableReply ? await this.inspectTurnErrorAfterSeq(sessionId, currentAfterSeq) : '';
-        if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
+        if (turnErr && RECOVERABLE_UPSTREAM_RE.test(turnErr)) {
           break;
         }
 
@@ -2016,10 +2620,12 @@ export class DshAdapter {
             });
             this.logger?.info?.(`[dsh-commander] premature stop (${check.reason}) on ${sessionId}; auto-continuing #${autoContinueCount}/${maxContinues}`);
             currentAfterSeq = state?.cursor ?? currentAfterSeq;
+            const curTaskForTurn = this.store.getTask(sessionId);
             this.store.upsertTask({
               sessionId,
               status: 'running',
               autoContinueCount,
+              turns: (curTaskForTurn?.turns || 1) + 1,
               lastAutoContinueAt: new Date().toISOString(),
               stoppedEarly: false,
               lastAfterSeq: currentAfterSeq,
@@ -2044,15 +2650,21 @@ export class DshAdapter {
         // Auto-Verify Gate
         const curTask = this.store.getTask(sessionId);
         if (verifyCommand && curTask?.cwd && this.store.config.autoVerifyEnabled !== false) {
-          this.emitSessionEvent(sessionId, {
-            type: 'verify-start',
-            command: verifyCommand,
-            summary: `开始自动验收：${verifyCommand}`,
-          });
-          const vRes = await runVerifyCommand(verifyCommand, curTask.cwd, verifyTimeoutSec);
-          verifyAttempt += 1;
-          verifyResult = { ...vRes, attempts: verifyAttempt };
-          this.store.upsertTask({ sessionId, verifyResult, verifyBounces: verifyAttempt });
+          this.activeVerifySessions.add(sessionId);
+          let vRes;
+          try {
+            this.emitSessionEvent(sessionId, {
+              type: 'verify-start',
+              command: verifyCommand,
+              summary: `开始自动验收：${verifyCommand}`,
+            });
+            vRes = await runVerifyCommand(verifyCommand, curTask.cwd, verifyTimeoutSec);
+          } finally {
+            this.activeVerifySessions.delete(sessionId);
+          }
+          verifyRuns += 1;
+          verifyResult = { ...vRes, attempts: verifyRuns };
+          this.store.upsertTask({ sessionId, verifyResult, verifyBounces });
           this.emitSessionEvent(sessionId, {
             type: 'verify-end',
             passed: vRes.passed,
@@ -2069,27 +2681,34 @@ export class DshAdapter {
           }
           this.store.recordMetric({ verifyFailed: 1 });
 
-          if (verifyAttempt <= maxVerifyRetries && (deadlineAt - Date.now()) > 15000) {
+          if (verifyBounces < maxVerifyRetries && (deadlineAt - Date.now()) > 15000) {
+            verifyBounces += 1;
             const reasoningTarget = options.profile?.roleModels?.reasoning || this.store.config.roleModels?.reasoning;
             if (this.store.config.autoEscalateOnRetry !== false && reasoningTarget) {
-              try {
-                const esc = await this.applyModelToSession(sessionId, reasoningTarget);
-                if (esc) {
-                  this.store.upsertTask({ sessionId, model: esc, escalatedModel: true });
+              const escCandidates = [reasoningTarget, ...(this.store.config.fallbackModels || [])].filter(Boolean);
+              const { ordered: orderedEsc } = this.circuitBreaker.orderCandidates(escCandidates);
+              const escTarget = orderedEsc.find((c) => this.circuitBreaker.acquireProbe(toModelKey(c))) || null;
+              if (escTarget) {
+                try {
+                  const esc = await this.applyModelToSession(sessionId, escTarget);
+                  if (esc) {
+                    this.store.upsertTask({ sessionId, model: esc, escalatedModel: true });
+                  }
+                } catch (escErr) {
+                  this.circuitBreaker.recordFailure(toModelKey(escTarget), escErr instanceof Error ? escErr.message : String(escErr), this.store.config.modelCooldownSec ?? 240);
                 }
-              } catch {
-                // ignore escalation failure
               }
             }
-            this.logger?.info?.(`[dsh-commander] verify gate failed (attempt ${verifyAttempt}/${maxVerifyRetries}) on ${sessionId}; bouncing error log back to DSH`);
+            this.logger?.info?.(`[dsh-commander] verify gate failed (retry ${verifyBounces}/${maxVerifyRetries}) on ${sessionId}; bouncing error log back to DSH`);
             currentAfterSeq = state?.cursor ?? currentAfterSeq;
             this.store.upsertTask({
               sessionId,
               status: 'running',
+              verifyBounces,
               lastAfterSeq: currentAfterSeq,
               turns: (this.store.getTask(sessionId)?.turns || 1) + 1,
             });
-            const bouncePrompt = buildVerifyFailureFollowup(vRes, verifyAttempt, maxVerifyRetries);
+            const bouncePrompt = buildVerifyFailureFollowup(vRes, verifyBounces, maxVerifyRetries);
             await this.sendPromptContentToSession(
               sessionId,
               [{ type: 'text', text: bouncePrompt }],
@@ -2120,6 +2739,9 @@ export class DshAdapter {
     }
 
     const fullState = await this.readSessionState(sessionId).catch(() => null);
+    if (status !== 'running') {
+      this.store.clearTaskActive?.(sessionId);
+    }
     if (latestTask) {
       const mKey = toModelKey(latestTask.model);
       if (status === 'idle' && !stoppedEarly && (!verifyResult || verifyResult.passed)) {
@@ -2127,6 +2749,7 @@ export class DshAdapter {
           succeeded: 1,
           durationSec: fullState?.liveProgress?.elapsedSec || 0,
           modelKey: mKey,
+          projectKey: latestTask.cwd || latestTask.workspaceId || latestTask.title || '',
           immediate: true,
         });
         this.notify(
@@ -2392,7 +3015,7 @@ export class DshAdapter {
 
   async checkAndAutoContinueBackground(sessionId) {
     if (!this.store.config.autoContinueEnabled) return false;
-    if (this.activeWaitSessions.has(sessionId) || this.cancelledSessions.has(sessionId)) return false;
+    if (this.isSessionManaged(sessionId) || this.cancelledSessions.has(sessionId)) return false;
     const task = this.store.getTask(sessionId);
     if (!task || task.doneMarkerSeen || task.budgetTripped || task.status === 'cancelled' || task.status === 'rolled-back') return false;
     const maxContinues = Number.isFinite(this.store.config.maxAutoContinues) ? this.store.config.maxAutoContinues : 5;
@@ -2410,7 +3033,7 @@ export class DshAdapter {
 
       // Skip background auto-continue if the turn failed with a recoverable upstream error (429/5xx)
       const turnErr = await this.inspectTurnErrorAfterSeq(sessionId, turnStartSeq);
-      if (turnErr && RECOVERABLE_ERROR_RE.test(turnErr)) {
+      if (turnErr && RECOVERABLE_UPSTREAM_RE.test(turnErr)) {
         this.circuitBreaker.recordFailure(toModelKey(task.model), turnErr, this.store.config.modelCooldownSec ?? 240);
         this.logger?.info?.(`[dsh-commander] skipping background auto-continue on ${sessionId} due to recoverable error: ${turnErr.slice(0, 100)}`);
         return false;
@@ -2424,7 +3047,7 @@ export class DshAdapter {
         return false;
       }
       const assistantMsgs = turnMsgs.filter((m) => m.role === 'assistant');
-      const hasDoneMarkerInTurn = assistantMsgs.some((m) => String(m.text || '').includes(TASK_DONE_MARKER));
+      const hasDoneMarkerInTurn = assistantMsgs.some((m) => hasDoneMarker(String(m.text || '')));
       if (hasDoneMarkerInTurn) {
         this.store.upsertTask({ sessionId, doneMarkerSeen: true, stoppedEarly: false });
         return false;
@@ -2464,6 +3087,7 @@ export class DshAdapter {
     }
     this.cancelledSessions.add(sessionId);
     this.releaseDeferredLock(sessionId);
+    this.store.clearTaskActive?.(sessionId);
     const result = sessionController.cancel({ sessionId });
     const existing = this.store.getTask(sessionId);
     if (existing && existing.status !== 'budget-tripped') {
@@ -2485,6 +3109,7 @@ export class DshAdapter {
       throw Object.assign(new Error(`Failed to delete session "${sessionId}": ${String(err)}`), { statusCode: 400 });
     }
     this.store.deleteTask(sessionId);
+    this.store.clearTaskActive?.(sessionId);
     deleteCheckpoint(sessionId, this.store.checkpointsDir);
     this.cleanupSessionMemory(sessionId);
     return { sessionId, deleted: true };
@@ -2519,6 +3144,7 @@ export class DshAdapter {
       try {
         await sessionController.delete({ sessionId: sid });
         this.store.deleteTask(sid);
+        this.store.clearTaskActive?.(sid);
         deleteCheckpoint(sid, this.store.checkpointsDir);
         this.cleanupSessionMemory(sid);
         deletedIds.push(sid);
@@ -2527,6 +3153,7 @@ export class DshAdapter {
         // If session is already absent from DSH Desktop, still clean up local commander records & checkpoint
         if (/not found|does not exist|missing|404/i.test(msg)) {
           this.store.deleteTask(sid);
+          this.store.clearTaskActive?.(sid);
           deleteCheckpoint(sid, this.store.checkpointsDir);
           this.cleanupSessionMemory(sid);
           deletedIds.push(sid);

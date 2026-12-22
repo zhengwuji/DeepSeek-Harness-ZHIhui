@@ -21,6 +21,9 @@ const desiredPath = path.join(generationsDir, 'desired.json');
 const bridgeFilePath = path.join(harnessDir, 'dsh-commander', 'bridge.json');
 
 const FILES_TO_COPY = ['package.json', 'index.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'lib'];
+const KEEP_BACKUPS = 5;
+const BACKUP_PREFIX = 'dsh-commander-install-';
+const backupsRoot = path.join(harnessDir, 'Backups');
 
 function isDshRunning() {
   // Check bridge.json pid first
@@ -73,9 +76,47 @@ function computeDirHash(rootDir) {
   return hash.digest('hex').slice(0, 12);
 }
 
+function listBackups() {
+  if (!fs.existsSync(backupsRoot)) return [];
+  return fs.readdirSync(backupsRoot, { withFileTypes: true })
+    .filter((ent) => ent.isDirectory() && ent.name.startsWith(BACKUP_PREFIX))
+    .map((ent) => {
+      const fullPath = path.join(backupsRoot, ent.name);
+      let mtimeMs = 0;
+      try { mtimeMs = fs.statSync(fullPath).mtimeMs; } catch { /* ignore */ }
+      return { name: ent.name, fullPath, mtimeMs };
+    })
+    .sort((a, b) => b.name.localeCompare(a.name) || (b.mtimeMs - a.mtimeMs));
+}
+
+function rotateBackups(keep = KEEP_BACKUPS) {
+  const backups = listBackups();
+  if (backups.length <= keep) return;
+  for (const old of backups.slice(keep)) {
+    try {
+      fs.rmSync(old.fullPath, { recursive: true, force: true });
+      console.log('Pruned old backup:', old.fullPath);
+    } catch (err) {
+      console.warn(`Could not prune old backup ${old.fullPath}:`, err?.code || String(err));
+    }
+  }
+}
+
+function readInstalledVersion(pkgJsonPath) {
+  try {
+    if (!fs.existsSync(pkgJsonPath)) return 'none';
+    const desktopPkg = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+    return desktopPkg?.dsh?.desktop?.generationProjection?.plugins?.[pkg.name]?.visibleVersion
+      || desktopPkg?.dependencies?.[pkg.name]
+      || 'none';
+  } catch {
+    return 'unknown';
+  }
+}
+
 function backupFiles() {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backupDir = path.join(harnessDir, 'Backups', `dsh-commander-install-${pkg.version}-${stamp}`);
+  const backupDir = path.join(backupsRoot, `${BACKUP_PREFIX}${pkg.version}-${stamp}`);
   fs.mkdirSync(backupDir, { recursive: true });
   for (const f of [desiredPath, desktopPkgPath]) {
     if (fs.existsSync(f)) {
@@ -83,6 +124,41 @@ function backupFiles() {
     }
   }
   console.log('Backed up DSH profile metadata to:', backupDir);
+  rotateBackups(KEEP_BACKUPS);
+}
+
+function rollbackLatest() {
+  const backups = listBackups();
+  if (backups.length === 0) {
+    console.error(`[ABORT] No backups found under ${backupsRoot}`);
+    process.exit(1);
+  }
+  const latest = backups[0];
+  const prevVersion = readInstalledVersion(desktopPkgPath);
+  const backupDesktopPkgPath = path.join(latest.fullPath, path.basename(desktopPkgPath));
+  const backupDesiredPath = path.join(latest.fullPath, path.basename(desiredPath));
+  if (!fs.existsSync(backupDesiredPath) || !fs.existsSync(backupDesktopPkgPath)) {
+    throw new Error(`Backup directory is missing metadata files: ${latest.fullPath}`);
+  }
+  const targetVersion = readInstalledVersion(backupDesktopPkgPath);
+  console.log(`Rolling back DSH plugin (${prevVersion} -> ${targetVersion}) from: ${latest.fullPath}`);
+  fs.copyFileSync(backupDesiredPath, desiredPath);
+  fs.copyFileSync(backupDesktopPkgPath, desktopPkgPath);
+
+  const restoredPkg = JSON.parse(fs.readFileSync(desktopPkgPath, 'utf8'));
+  const restoredGenId = restoredPkg?.dsh?.desktop?.generationProjection?.plugins?.[pkg.name]?.generationId || '';
+  if (restoredGenId) {
+    const restoredPkgDest = path.join(liveDir, restoredGenId, 'node_modules', pkg.name);
+    const linkPath = path.join(desktopNodeModules, pkg.name);
+    if (fs.existsSync(restoredPkgDest)) {
+      removeLinkOrDir(linkPath);
+      fs.symlinkSync(restoredPkgDest, linkPath, 'junction');
+      console.log('Restored junction:', linkPath, '->', restoredPkgDest);
+    } else {
+      console.warn(`[WARN] Restored generation directory no longer exists on disk: ${restoredPkgDest}`);
+    }
+  }
+  console.log('Successfully rolled back DSH Desktop plugin metadata!');
 }
 
 function removeLinkOrDir(targetPath) {
@@ -100,6 +176,7 @@ function removeLinkOrDir(targetPath) {
 
 function main() {
   const force = process.argv.includes('--force');
+  const rollback = process.argv.includes('--rollback');
   const status = isDshRunning();
   if (status.running && !force) {
     console.error(`[ABORT] DSH Desktop appears to be running (${status.reason}).`);
@@ -107,9 +184,16 @@ function main() {
     process.exit(2);
   }
 
+  if (rollback) {
+    rollbackLatest();
+    return;
+  }
+
   if (!fs.existsSync(desiredPath) || !fs.existsSync(desktopPkgPath)) {
     throw new Error(`DSH Desktop profile files not found under ${profilesDir}`);
   }
+  const prevVersion = readInstalledVersion(desktopPkgPath);
+  console.log(`[INFO] DSH plugin version: ${prevVersion} -> ${pkg.version}`);
   backupFiles();
 
   const shortHash = computeDirHash(pluginRoot);

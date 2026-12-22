@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio server for DSH Commander (v2.4.0).
+ * Zero-dependency MCP stdio server for DSH Commander (v2.5.0).
  * Connects to the local DSH Desktop `dsh-commander` plugin bridge
  * via `%APPDATA%/dsh-desktop/harness/dsh-commander/bridge.json`.
  */
@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER_NAME = 'dsh-commander';
-const SERVER_VERSION = '2.4.0';
+const SERVER_VERSION = '2.5.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 const FALLBACK_WORKFLOW_PROMPT = [
@@ -69,7 +69,16 @@ async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000
       signal: ac.signal,
     });
     const text = await resp.text();
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    const isJson = contentType.includes('application/json') || contentType.includes('+json');
     let data;
+    if (resp.ok && text && !isJson) {
+      return {
+        ok: true,
+        format: contentType.includes('markdown') ? 'markdown' : 'text',
+        content: text,
+      };
+    }
     try { data = text ? JSON.parse(text) : {}; } catch { data = { ok: false, error: text || `HTTP ${resp.status}` }; }
     if (!resp.ok || data.ok === false) throw new Error(data.error || `DSH bridge returned HTTP ${resp.status}`);
     return data;
@@ -86,60 +95,159 @@ async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000
   }
 }
 
+function emitProgress(progressToken, progress, message, total = undefined) {
+  if (progressToken === undefined || progressToken === null) return;
+  const params = {
+    progressToken,
+    progress,
+    message: String(message || ''),
+  };
+  if (typeof total === 'number' && Number.isFinite(total)) params.total = total;
+  writeMessage({
+    jsonrpc: '2.0',
+    method: 'notifications/progress',
+    params,
+  });
+}
+
+function startProgressTicker(progressToken, label, state = { step: 0 }, intervalMs = 5000) {
+  if (progressToken === undefined || progressToken === null) return () => {};
+  const startedAt = Date.now();
+  const timer = setInterval(() => {
+    state.step += 1;
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    emitProgress(progressToken, state.step, `${label} (${elapsedSec}s)`);
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+function parseSseFrame(rawFrame) {
+  const lines = rawFrame.split(/\r?\n/);
+  let eventType = '';
+  const dataLines = [];
+  for (const line of lines) {
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      eventType = line.slice(6).replace(/^ /, '');
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+  if (dataLines.length === 0) return null;
+  return { eventType, data: dataLines.join('\n') };
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * Subscribe to the bridge SSE stream for a session and forward events as MCP `notifications/progress`.
+ * Subscribe to the bridge SSE stream (per-session or global `/v1/stream`)
+ * and forward events as MCP `notifications/progress`.
  * Returns a stop() function that cleanly aborts the SSE connection.
  */
-function startSseProgressBridge(sessionId, progressToken) {
-  if (!sessionId || progressToken === undefined || progressToken === null) {
+function startSseProgressBridge(sessionId, progressToken, state = { step: 0 }) {
+  if (progressToken === undefined || progressToken === null) {
     return () => {};
   }
   const ac = new AbortController();
-  let step = 0;
+  let stopped = false;
+  const streamPath = sessionId
+    ? `/v1/session/${encodeURIComponent(sessionId)}/stream`
+    : '/v1/stream';
+
+  const forwardFrame = (rawFrame) => {
+    const parsedFrame = parseSseFrame(rawFrame);
+    if (!parsedFrame) return;
+    try {
+      const ev = JSON.parse(parsedFrame.data);
+      if (ev && ev.replayed) return;
+      state.step += 1;
+      const type = (ev && ev.type) || parsedFrame.eventType || 'activity';
+      const detail = (ev && (ev.summary || ev.toolName || ev.status || ev.sessionId)) || '';
+      emitProgress(progressToken, state.step, `[${type}] ${detail}`.trim());
+    } catch { /* ignore malformed frame */ }
+  };
 
   (async () => {
-    try {
-      const bridge = loadBridgeInfo();
-      const resp = await fetch(`${bridge.url}/v1/session/${encodeURIComponent(sessionId)}/stream`, {
-        headers: { Authorization: `Bearer ${bridge.token}` },
-        signal: ac.signal,
-      });
-      if (!resp.ok || !resp.body) return;
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const chunk = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          const dataLine = chunk.split('\n').find((l) => l.startsWith('data:'));
-          if (!dataLine) continue;
-          try {
-            const ev = JSON.parse(dataLine.slice(5).trim());
-            if (ev.replayed) continue;
-            step += 1;
-            writeMessage({
-              jsonrpc: '2.0',
-              method: 'notifications/progress',
-              params: {
-                progressToken,
-                progress: step,
-                message: `[${ev.type || 'activity'}] ${ev.summary || ev.toolName || ev.status || ''}`.trim(),
-              },
-            });
-          } catch { /* ignore malformed frame */ }
+    const maxAttempts = 5;
+    let attempt = 0;
+    while (!stopped && !ac.signal.aborted && attempt < maxAttempts) {
+      let opened = false;
+      try {
+        const bridge = loadBridgeInfo();
+        const resp = await fetch(`${bridge.url}${streamPath}`, {
+          headers: {
+            Authorization: `Bearer ${bridge.token}`,
+            Accept: 'text/event-stream',
+          },
+          signal: ac.signal,
+        });
+        if (!resp.ok || !resp.body) {
+          // Stop cleanly on non-retryable responses (e.g. older bridge without global /v1/stream)
+          if (resp.status === 401 || resp.status === 403 || resp.status === 404 || resp.status === 405) {
+            break;
+          }
+          attempt += 1;
+          if (!stopped && !ac.signal.aborted && attempt < maxAttempts) {
+            await sleepAbortable(Math.min(500 * (2 ** (attempt - 1)), 5000), ac.signal);
+          }
+          continue;
+        }
+        opened = true;
+        attempt = 0;
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) {
+            buf += dec.decode();
+            break;
+          }
+          buf += dec.decode(value, { stream: true });
+          const frames = buf.split(/\r?\n\r?\n/);
+          buf = frames.pop() ?? '';
+          for (const frame of frames) {
+            if (frame) forwardFrame(frame);
+          }
+        }
+        // Flush any trailing partial buffer left at stream EOF
+        if (buf.trim()) {
+          for (const frame of buf.split(/\r?\n\r?\n/)) {
+            if (frame.trim()) forwardFrame(frame);
+          }
+        }
+        if (stopped || ac.signal.aborted) break;
+        attempt += 1;
+        if (attempt < maxAttempts) {
+          await sleepAbortable(Math.min(500 * (2 ** (attempt - 1)), 5000), ac.signal);
+        }
+      } catch {
+        if (stopped || ac.signal.aborted) break;
+        attempt += opened ? 1 : 1;
+        if (attempt < maxAttempts) {
+          await sleepAbortable(Math.min(500 * (2 ** (attempt - 1)), 5000), ac.signal);
         }
       }
-    } catch {
-      // ignore stream abort/errors
     }
   })();
 
   return () => {
+    stopped = true;
     try { ac.abort(); } catch { /* ignore */ }
   };
 }
@@ -196,6 +304,8 @@ const TOOLS = [
         provider: { type: 'string', description: '仅在用户明确要求临时覆盖模型时填写，默认留空。' },
         model: { type: 'string', description: '仅在用户明确要求临时覆盖模型时填写，默认留空。' },
         reasoningEffort: { type: 'string', description: '可选：覆盖推理强度。' },
+        templateId: { type: 'string', description: '可选：任务模板 ID（可通过 dsh_manage_templates 查询）。' },
+        priority: { type: 'integer', minimum: -10, maximum: 10, description: '可选：任务排队优先级（-10 到 10，数值越大越优先，默认 0）。' },
       },
       required: ['prompt'],
       additionalProperties: false,
@@ -475,6 +585,99 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dsh_get_logs',
+    description: '获取指定 DSH 会话的增量运行日志流（支持 afterSeq 游标翻页与 limit 限制）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'DSH 会话 ID。' },
+        afterSeq: { type: 'integer', minimum: 0, description: '可选：仅返回序号大于 afterSeq 的日志。' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: '可选：最多返回日志条数（默认 100）。' },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_merge_worktree',
+    description: '将指定隔离 Git Worktree 的分支改动合并回目标分支（支持 dryRun 预检、自动提交、合并后清理与删除临时分支）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '要合并的 worktree ID（可通过 dsh_cleanup_worktree list 获取）。' },
+        targetBranch: { type: 'string', description: '可选：目标合并分支。' },
+        dryRun: { type: 'boolean', description: '可选：仅执行合并与冲突预检，不改动目标分支。' },
+        autoCommit: { type: 'boolean', description: '可选：合并前若存在未提交改动是否自动提交。' },
+        autoCommitMessage: { type: 'string', description: '可选：autoCommit 为 true 时的提交说明。' },
+        cleanup: { type: 'boolean', description: '可选：合并成功后是否清理 worktree 目录。' },
+        deleteBranch: { type: 'boolean', description: '可选：合并并清理后是否删除临时分支。' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_manage_templates',
+    description: '管理可复用任务模板（list 查看、upsert 新建/更新、delete 删除）。派单时可在 dsh_dispatch_task 传入 templateId 自动套用。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'upsert', 'delete'], description: '操作类型，默认 list。' },
+        id: { type: 'string', description: 'action=delete 时的模板 ID。' },
+        template: {
+          type: 'object',
+          description: 'action=upsert 时的模板对象。',
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            description: { type: 'string' },
+            promptPrefix: { type: 'string' },
+            role: { type: 'string', enum: ['coding', 'vision', 'reasoning', ''] },
+            verifyCommand: { type: 'string' },
+            priority: { type: 'integer', minimum: -10, maximum: 10 },
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_queue_control',
+    description: '查看或控制任务调度队列（status 查看队列、pause 暂停派发、resume 恢复派发、priority 调整排队任务优先级 -10..10）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['status', 'pause', 'resume', 'priority'], description: '操作类型，默认 status。' },
+        sessionId: { type: 'string', description: 'action=priority 时的目标会话 ID。' },
+        priority: { type: 'integer', minimum: -10, maximum: 10, description: 'action=priority 时的目标优先级（-10 到 10）。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_recovery',
+    description: '管理异常中断/重启后待恢复的任务（list 查看、resume 恢复续跑、dismiss 忽略移除）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'dismiss', 'resume'], description: '操作类型，默认 list。' },
+        sessionId: { type: 'string', description: 'action=dismiss 或 resume 时的目标会话 ID（dismiss 留空可忽略全部）。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_export_report',
+    description: '导出指挥中心统计与运行报告（支持 json 或 markdown 格式）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        format: { type: 'string', enum: ['json', 'markdown'], description: '导出格式，默认 json。' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 const PROMPTS = [
@@ -524,11 +727,19 @@ async function executeTool(name, args = {}, ctx = {}) {
         verifyCommand: args.verifyCommand, maxVerifyRetries: args.maxVerifyRetries,
         permissionPreset: args.permissionPreset, provider: args.provider, model: args.model,
         reasoningEffort: args.reasoningEffort, wait, autoContinue: args.autoContinue,
+        templateId: args.templateId,
+        priority: args.priority !== undefined && args.priority !== null ? Number(args.priority) : undefined,
         timeoutMs: timeoutSec * 1000,
       };
       // Allow extra headroom for verify retries on top of wait timeout
       const httpTimeout = (timeoutSec + 90) * 1000;
-      return attachNextStepReminder(await callBridge('POST', '/v1/dispatch', payload, httpTimeout, signal));
+      const progressState = { step: 0 };
+      const stopSse = wait ? startSseProgressBridge(null, progressToken, progressState) : () => {};
+      try {
+        return attachNextStepReminder(await callBridge('POST', '/v1/dispatch', payload, httpTimeout, signal));
+      } finally {
+        stopSse();
+      }
     }
 
     case 'dsh_dispatch_batch': {
@@ -541,7 +752,24 @@ async function executeTool(name, args = {}, ctx = {}) {
       // Dynamically size HTTP timeout for serial / queued batches up to 30 minutes
       const sumTimeoutMs = tasks.reduce((acc, t) => acc + t.timeoutMs, 0);
       const httpTimeout = wait ? Math.min(Math.max(sumTimeoutMs + 60000, 180000), 1800000) : 60000;
-      return await callBridge('POST', '/v1/dispatch-batch', { tasks, wait, isolateWorktree }, httpTimeout, signal);
+      const progressState = { step: 0 };
+      if (progressToken !== undefined && progressToken !== null) {
+        progressState.step += 1;
+        emitProgress(progressToken, progressState.step, `正在派发批量任务（共 ${tasks.length} 项）...`);
+      }
+      const stopSse = wait ? startSseProgressBridge(null, progressToken, progressState) : () => {};
+      const stopTicker = wait ? startProgressTicker(progressToken, `批量任务执行中（${tasks.length} 项）`, progressState) : () => {};
+      try {
+        const res = await callBridge('POST', '/v1/dispatch-batch', { tasks, wait, isolateWorktree }, httpTimeout, signal);
+        if (progressToken !== undefined && progressToken !== null) {
+          progressState.step += 1;
+          emitProgress(progressToken, progressState.step, wait ? `批量任务已完成（${tasks.length} 项）` : `批量任务已入队（${tasks.length} 项）`);
+        }
+        return res;
+      } finally {
+        stopTicker();
+        stopSse();
+      }
     }
 
     case 'dsh_wait_session': {
@@ -658,14 +886,26 @@ async function executeTool(name, args = {}, ctx = {}) {
     case 'dsh_followup_task': {
       const wait = args.wait !== false;
       const timeoutSec = Math.min(Math.max(Number(args.timeoutSec) || 180, 5), 300);
-      const stopSse = wait ? startSseProgressBridge(args.sessionId, progressToken) : () => {};
+      const progressState = { step: 0 };
+      if (progressToken !== undefined && progressToken !== null) {
+        progressState.step += 1;
+        emitProgress(progressToken, progressState.step, `正在向会话 ${args.sessionId} 发送跟进指令...`);
+      }
+      const stopSse = wait ? startSseProgressBridge(args.sessionId, progressToken, progressState) : () => {};
+      const stopTicker = wait ? startProgressTicker(progressToken, `等待会话 ${args.sessionId} 跟进执行`, progressState) : () => {};
       try {
-        return attachNextStepReminder(await callBridge('POST', '/v1/followup', {
+        const res = attachNextStepReminder(await callBridge('POST', '/v1/followup', {
           sessionId: args.sessionId, prompt: args.prompt, images: args.images,
           verifyCommand: args.verifyCommand, role: args.role, resetBudget: Boolean(args.resetBudget),
           wait, timeoutMs: timeoutSec * 1000,
         }, (timeoutSec + 90) * 1000, signal));
+        if (progressToken !== undefined && progressToken !== null) {
+          progressState.step += 1;
+          emitProgress(progressToken, progressState.step, wait ? `会话 ${args.sessionId} 跟进轮次已完成` : `会话 ${args.sessionId} 跟进指令已发送`);
+        }
+        return res;
       } finally {
+        stopTicker();
         stopSse();
       }
     }
@@ -686,6 +926,77 @@ async function executeTool(name, args = {}, ctx = {}) {
         throw new Error('请传入 sessionId，或设置 deleteCompleted: true 批量删除已完工会话');
       }
       return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/delete`, {}, 15000, signal);
+    }
+
+    case 'dsh_get_logs': {
+      const qs = new URLSearchParams();
+      if (args.afterSeq !== undefined && args.afterSeq !== null) qs.set('afterSeq', String(Number(args.afterSeq)));
+      if (args.limit !== undefined && args.limit !== null) qs.set('limit', String(Math.min(Math.max(Number(args.limit) || 100, 1), 500)));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callBridge('GET', `/v1/session/${encodeURIComponent(args.sessionId)}/logs${suffix}`, undefined, 20000, signal);
+    }
+
+    case 'dsh_merge_worktree':
+      return await callBridge('POST', '/v1/worktrees/merge', {
+        id: args.id,
+        targetBranch: args.targetBranch,
+        dryRun: args.dryRun !== undefined ? Boolean(args.dryRun) : undefined,
+        autoCommit: args.autoCommit !== undefined ? Boolean(args.autoCommit) : undefined,
+        autoCommitMessage: args.autoCommitMessage,
+        cleanup: args.cleanup !== undefined ? Boolean(args.cleanup) : undefined,
+        deleteBranch: args.deleteBranch !== undefined ? Boolean(args.deleteBranch) : undefined,
+      }, 60000, signal);
+
+    case 'dsh_manage_templates': {
+      const action = args.action || 'list';
+      if (action === 'list') {
+        return await callBridge('GET', '/v1/templates', undefined, 15000, signal);
+      }
+      if (action === 'delete') {
+        if (!args.id) throw new Error('action=delete 时必须传入模板 id');
+        return await callBridge('DELETE', `/v1/templates/${encodeURIComponent(args.id)}`, undefined, 15000, signal);
+      }
+      if (action === 'upsert') {
+        if (!args.template || typeof args.template !== 'object') throw new Error('action=upsert 时必须传入 template 对象');
+        const payload = {
+          ...args.template,
+          ...(args.id && !args.template.id ? { id: args.id } : {}),
+        };
+        return await callBridge('POST', '/v1/templates', payload, 15000, signal);
+      }
+      throw new Error(`不支持的 template action: ${action}`);
+    }
+
+    case 'dsh_queue_control': {
+      const action = args.action || 'status';
+      if (action === 'pause') return await callBridge('POST', '/v1/queue/pause', {}, 15000, signal);
+      if (action === 'resume') return await callBridge('POST', '/v1/queue/resume', {}, 15000, signal);
+      if (action === 'priority') {
+        if (!args.sessionId) throw new Error('action=priority 时必须传入 sessionId');
+        if (args.priority === undefined || args.priority === null) throw new Error('action=priority 时必须传入 priority');
+        return await callBridge('POST', '/v1/queue/priority', {
+          sessionId: args.sessionId,
+          priority: Number(args.priority),
+        }, 15000, signal);
+      }
+      return await callBridge('GET', '/v1/queue', undefined, 15000, signal);
+    }
+
+    case 'dsh_recovery': {
+      const action = args.action || 'list';
+      if (action === 'dismiss') {
+        return await callBridge('POST', '/v1/recovery/dismiss', args.sessionId ? { sessionId: args.sessionId } : {}, 15000, signal);
+      }
+      if (action === 'resume') {
+        if (!args.sessionId) throw new Error('action=resume 时必须传入 sessionId');
+        return await callBridge('POST', '/v1/recovery/resume', { sessionId: args.sessionId }, 30000, signal);
+      }
+      return await callBridge('GET', '/v1/recovery', undefined, 15000, signal);
+    }
+
+    case 'dsh_export_report': {
+      const format = args.format === 'markdown' ? 'markdown' : 'json';
+      return await callBridge('GET', `/v1/stats/export?format=${encodeURIComponent(format)}`, undefined, 20000, signal);
     }
 
     default:
@@ -770,8 +1081,21 @@ async function handleRpc(req) {
   }
 }
 
+const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
+
+function sendJsonRpcError(id, code, message) {
+  writeMessage({
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: { code, message },
+  });
+}
+
 let buffer = Buffer.alloc(0);
+let fatalInputError = false;
 function pumpBuffer() {
+  if (fatalInputError) return;
   while (buffer.length > 0) {
     let start = 0;
     while (start < buffer.length && (buffer[start] === 0x0a || buffer[start] === 0x0d)) start += 1;
@@ -782,24 +1106,74 @@ function pumpBuffer() {
     if (/^Content-Length:/i.test(headPreview)) {
       responseMode = 'content-length';
       const sepIdx = buffer.indexOf('\r\n\r\n');
-      if (sepIdx === -1) return;
-      const m = buffer.subarray(0, sepIdx).toString('ascii').match(/Content-Length:\s*(\d+)/i);
-      if (!m) { buffer = buffer.subarray(sepIdx + 4); continue; }
-      const contentLen = Number(m[1]);
+      if (sepIdx === -1) {
+        if (buffer.length > MAX_HEADER_BYTES) {
+          sendJsonRpcError(null, -32600, `Invalid Request: header exceeds ${MAX_HEADER_BYTES} bytes`);
+          buffer = Buffer.alloc(0);
+          fatalInputError = true;
+          process.stdin.destroy();
+        }
+        return;
+      }
+      const headerText = buffer.subarray(0, sepIdx).toString('ascii');
+      const m = headerText.match(/^Content-Length:\s*([^\r\n]+)$/im);
+      const rawLen = m ? m[1].trim() : '';
+      if (!m || !/^\d+$/.test(rawLen)) {
+        sendJsonRpcError(null, -32600, 'Invalid Request: malformed Content-Length header');
+        buffer = Buffer.alloc(0);
+        fatalInputError = true;
+        process.stdin.destroy();
+        return;
+      }
+      const contentLen = Number(rawLen);
+      if (!Number.isSafeInteger(contentLen) || contentLen < 0 || contentLen > MAX_MESSAGE_BYTES) {
+        sendJsonRpcError(null, -32600, `Invalid Request: Content-Length ${rawLen} exceeds max ${MAX_MESSAGE_BYTES} bytes`);
+        buffer = Buffer.alloc(0);
+        fatalInputError = true;
+        process.stdin.destroy();
+        return;
+      }
       const bodyStart = sepIdx + 4;
       if (buffer.length < bodyStart + contentLen) return;
       const bodyText = buffer.subarray(bodyStart, bodyStart + contentLen).toString('utf8');
       buffer = buffer.subarray(bodyStart + contentLen);
-      try { void handleRpc(JSON.parse(bodyText)); } catch { /* ignore */ }
+      let parsed;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch (err) {
+        sendJsonRpcError(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+      void handleRpc(parsed);
       continue;
     }
 
     const nlIdx = buffer.indexOf(0x0a);
-    if (nlIdx === -1) return;
+    if (nlIdx === -1) {
+      if (buffer.length > MAX_MESSAGE_BYTES) {
+        sendJsonRpcError(null, -32600, `Invalid Request: message exceeds max ${MAX_MESSAGE_BYTES} bytes`);
+        buffer = Buffer.alloc(0);
+        fatalInputError = true;
+        process.stdin.destroy();
+      }
+      return;
+    }
+    if (nlIdx > MAX_MESSAGE_BYTES) {
+      sendJsonRpcError(null, -32600, `Invalid Request: message exceeds max ${MAX_MESSAGE_BYTES} bytes`);
+      buffer = buffer.subarray(nlIdx + 1);
+      continue;
+    }
     const line = buffer.subarray(0, nlIdx).toString('utf8').trim();
     buffer = buffer.subarray(nlIdx + 1);
     if (!line) continue;
-    try { void handleRpc(JSON.parse(line)); } catch { /* ignore */ }
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      sendJsonRpcError(null, -32700, `Parse error: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    void handleRpc(parsed);
   }
 }
 

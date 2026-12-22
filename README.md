@@ -1,10 +1,10 @@
-# DeepSeek-Harness 指挥中心 (`dsh-commander` v2.4.0)
+# DeepSeek-Harness 指挥中心 (`dsh-commander` v2.5.0)
 
 让外部 AI（Antigravity、Claude Code、Codex、Cursor、Windsurf 等）通过本机安全桥接（`127.0.0.1` + Bearer Token）直接指挥你的 **DSH Desktop**，严格使用你在 DSH 界面里手动选好的 AI 模型干活，并固化全链路自动化验收、远程审批、防偷停、防烧额度与无打扰安全保障。
 
 > 面向外部 AI Agent 的完整接入手册与工具速查见：[AI使用教程.md](AI使用教程.md)。
 
-## 核心功能清单（v2.4.0）
+## 核心功能清单（v2.5.0）
 
 1. **手动选定接单模型 + 快捷槽位（最多 8 个）+ 角色自动路由**：支持按提供方筛选、关键词秒搜、视觉标记（`[图]`）及推理强度；可选绑定「常规编码 / 视觉识图 / 疑难深思」角色模型（带截图自动切视觉模型、返工/验收失败自动升级深思模型）。
 2. **主/备模型自动故障切换链 + 模型健康度断路器**：主模型遇 `403/429/5xx`/限流/超时自动切备用模型续跑，并将异常模型自动置入短时冷却（默认 240s），新单直接绕行健康模型，支持面板与 `dsh_model_health` 手动复位。
@@ -15,7 +15,9 @@
 7. **项目 / 工作区级 Profile（含 `.dsh-commander.json`）**：按目录或工作区绑定独立的 `verifyCommand`、角色模型、权限预设与预算上限，也支持在项目根目录放置 `.dsh-commander.json` 自动生效。
 8. **单任务防烧额度熔断 + 费用估算看板**：支持最大 Token / 轮次 / 耗时熔断（含后台周期巡检）与自定义各模型单价，统计看板展示今日/7天派单数、Token、估算费用、验收通过率与防偷停统计。
 9. **同目录防冲突串行锁 + 跨项目并发 + 同仓库 Git Worktree 隔离并行**：同目录自动串行加锁（含 `wait:false` 后台持锁防踩踏）；`dsh_dispatch_batch` 支持 `isolateWorktree: true` 为同仓库多任务自动建独立 worktree 并行开发与验收。
-10. **4-Tab 零构建指挥台 + 不抢焦点安全通知 + 外部客户端一键接入**：重构为「控制台总览 / 任务监控 / 模型与路由 / 项目与高级」4 个 Tab，内置一键健康自测派单；Windows Toast 通知采用 Base64 XML 防注入与节流；自动探测并备份写入 Claude Code / Cursor / Windsurf / Codex 的 MCP 配置。
+10. **4-Tab 零构建指挥台 + 跨平台安全通知 + 外部客户端一键接入**：重构为「控制台总览 / 任务监控 / 模型与路由 / 项目与高级」4 个 Tab，支持 SSE 实时流（含轮询降级）、模型/项目柱状图、报告导出（JSON/Markdown）、队列暂停/恢复与优先级、搜索筛选与批量删除、崩溃恢复与插件更新提示条；内置一键健康自测派单；Windows Toast 支持 Base64 防注入与 `clickUrl` 协议回调（并兼容 macOS/Linux）；自动探测并备份写入 Claude Code / Cursor / Windsurf / Codex / VS Code Cline / Roo Code / OpenCode 的 MCP 配置。
+11. **Worktree 元数据持久化与一键预演/合并（`dsh_merge_worktree`）**：独立 sidecar 与 `worktrees.json` 持久化，重启后仍可安全清理与合并；支持 `dryRun` 冲突预演、`autoCommit`、冲突自动 `merge --abort` 与一键合并清理闭环。
+12. **任务模板 CRUD、断路器半开探测与智能验收摘要**：内置并支持自定义任务模板（`dsh_manage_templates`）；断路器升级 `closed/open/half-open` 单探测、指数退避与 `Retry-After`；验收日志改为首段+关键报错+尾段智能摘要；内置主流模型参考价与 Prompt Cache 分层计费；安装脚本支持备份自动轮转（保留 5 份）与 `--rollback` 一键回滚。
 
 ## 目录结构
 
@@ -44,7 +46,7 @@ DeepSeek-Harness指挥中心/
 │   ├── plugin.json
 │   ├── mcp_config.json
 │   ├── assets/logo.svg
-│   ├── server/mcp-server.mjs        # 零依赖 MCP stdio 服务（22 个工具 + progress/cancel）
+│   ├── server/mcp-server.mjs        # 零依赖 MCP stdio 服务（28 个工具 + progress/cancel）
 │   ├── rules/AGENTS.md
 │   └── skills/dsh-commander/SKILL.md
 ├── tests/                           # 零依赖 node:test 单元测试与端到端集成测试

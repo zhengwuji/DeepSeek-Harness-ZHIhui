@@ -3,25 +3,64 @@ import { timingSafeEqual } from 'node:crypto';
 import { detectExternalClients, installExternalClientMcp } from './client-installer.js';
 import { DEFAULT_PORT, PLUGIN_ID, PLUGIN_VERSION } from './store.js';
 
-function sendJson(res, status, payload) {
+const BODY_READ_TIMEOUT_MS = 15_000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 600;
+const ALLOWED_LOCAL_HOST_RE = /^(?:\[::1\]|127\.0\.0\.1|localhost)(?::\d{1,5})?$/i;
+const ALLOWED_LOCAL_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+function isAllowedLocalHost(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== 'string') return false;
+  return ALLOWED_LOCAL_HOST_RE.test(hostHeader.trim());
+}
+
+function getAllowedCorsOrigin(originHeader) {
+  if (!originHeader || typeof originHeader !== 'string') return '';
+  const trimmed = originHeader.trim();
+  return ALLOWED_LOCAL_ORIGIN_RE.test(trimmed) ? trimmed : '';
+}
+
+function clampQueryInt(raw, fallback, min, max) {
+  if (raw === null || raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, timeoutMs = BODY_READ_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      done(reject, Object.assign(new Error(`Request body read timeout (${timeoutMs}ms)`), { statusCode: 408 }));
+      req.destroy();
+    }, timeoutMs);
+    timer.unref?.();
+
     req.on('data', (chunk) => {
+      if (settled) return;
       total += chunk.length;
       if (total > 20 * 1024 * 1024) {
-        reject(Object.assign(new Error('Request body too large (max 20MB)'), { statusCode: 413 }));
+        done(reject, Object.assign(new Error('Request body too large (max 20MB)'), { statusCode: 413 }));
         req.destroy();
         return;
       }
@@ -29,14 +68,19 @@ function readJsonBody(req) {
     });
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8').trim();
-      if (!raw) return resolve({});
+      if (!raw) return done(resolve, {});
       try {
-        resolve(JSON.parse(raw));
+        done(resolve, JSON.parse(raw));
       } catch {
-        reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
+        done(reject, Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => done(reject, err));
+    req.on('close', () => {
+      if (!settled) {
+        done(reject, Object.assign(new Error('Request aborted before body completed'), { statusCode: 400 }));
+      }
+    });
   });
 }
 
@@ -57,9 +101,29 @@ export class CommanderBridgeServer {
     this.logger = logger;
     this.server = null;
     this.port = null;
+    this._stopped = false;
+    this.activeSseResponses = new Set();
+    this.requestTimestamps = [];
+    this.rateLimitWindowMs = RATE_LIMIT_WINDOW_MS;
+    this.rateLimitMax = RATE_LIMIT_MAX_REQUESTS;
+  }
+
+  _checkRateLimit() {
+    const now = Date.now();
+    const cutoff = now - this.rateLimitWindowMs;
+    while (this.requestTimestamps.length > 0 && this.requestTimestamps[0] <= cutoff) {
+      this.requestTimestamps.shift();
+    }
+    if (this.requestTimestamps.length >= this.rateLimitMax) {
+      const retryAfterSec = Math.max(1, Math.ceil((this.requestTimestamps[0] + this.rateLimitWindowMs - now) / 1000));
+      return { allowed: false, retryAfterSec };
+    }
+    this.requestTimestamps.push(now);
+    return { allowed: true, retryAfterSec: 0 };
   }
 
   async start() {
+    this._stopped = false;
     if (this.server) return this.port;
     const preferredPort = Number.isInteger(this.store.config.port) ? this.store.config.port : DEFAULT_PORT;
 
@@ -86,17 +150,29 @@ export class CommanderBridgeServer {
       server.listen(port, '127.0.0.1');
     });
 
+    let boundPort = null;
     try {
-      this.port = await listenOn(preferredPort);
+      boundPort = await listenOn(preferredPort);
     } catch (err) {
+      if (this._stopped) {
+        try { server.close(); } catch { /* ignore */ }
+        return null;
+      }
       if (preferredPort !== 0 && (err?.code === 'EADDRINUSE' || err?.code === 'EACCES')) {
         this.logger?.warn?.(`[dsh-commander] port ${preferredPort} unavailable (${err.code}), falling back to ephemeral port`);
-        this.port = await listenOn(0);
+        boundPort = await listenOn(0);
       } else {
         throw err;
       }
     }
 
+    if (this._stopped) {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(() => resolve()));
+      return null;
+    }
+
+    this.port = boundPort;
     this.server = server;
     this.store.writeBridgeInfo(this.port);
     this.logger?.info?.(`[dsh-commander] local bridge listening on http://127.0.0.1:${this.port}`);
@@ -104,45 +180,94 @@ export class CommanderBridgeServer {
   }
 
   async stop() {
+    this._stopped = true;
     this.store.removeBridgeInfo();
+    for (const res of [...this.activeSseResponses]) {
+      try {
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } catch { /* ignore */ }
+      try {
+        if (!res.destroyed) res.destroy();
+      } catch { /* ignore */ }
+    }
+    this.activeSseResponses.clear();
     if (!this.server) return;
     const srv = this.server;
     this.server = null;
     this.port = null;
+    srv.closeAllConnections?.();
     await new Promise((resolve) => {
       srv.close(() => resolve());
     });
   }
 
-  handleSseStream(req, res, sessionId) {
+  _attachSseStream(req, res, { connectedPayload, subscribe, extraHeaders = {} }) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
       'X-Accel-Buffering': 'no',
+      ...extraHeaders,
     });
-    res.write(`event: connected\ndata: ${JSON.stringify({ sessionId, time: new Date().toISOString() })}\n\n`);
+    this.activeSseResponses.add(res);
 
-    const unsubscribe = this.adapter.subscribeSessionEvents(
-      sessionId,
-      (ev) => {
-        if (res.writableEnded || res.destroyed) return;
-        res.write(`event: ${ev.type || 'activity'}\ndata: ${JSON.stringify(ev)}\n\n`);
-      },
-      { replay: 20 },
-    );
+    let backpressured = false;
+    let cleaned = false;
+    const onDrain = () => { backpressured = false; };
+    res.on('drain', onDrain);
+
+    const safeWrite = (chunk, { allowDrop = true } = {}) => {
+      if (cleaned || res.writableEnded || res.destroyed) return false;
+      if (backpressured && allowDrop) return false;
+      try {
+        const ok = res.write(chunk);
+        if (!ok) backpressured = true;
+        return ok;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    safeWrite(`event: connected\ndata: ${JSON.stringify(connectedPayload)}\n\n`, { allowDrop: false });
+
+    const unsubscribe = subscribe((ev) => {
+      safeWrite(`event: ${ev?.type || 'activity'}\ndata: ${JSON.stringify(ev)}\n\n`);
+    });
 
     const heartbeat = setInterval(() => {
-      if (res.writableEnded || res.destroyed) return;
-      res.write(': ping\n\n');
+      safeWrite(': ping\n\n', { allowDrop: true });
     }, 15000);
     heartbeat.unref?.();
 
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
-      unsubscribe();
+      res.off('drain', onDrain);
+      this.activeSseResponses.delete(res);
+      try { unsubscribe?.(); } catch { /* ignore */ }
     };
     res.on('close', cleanup);
+    res.on('error', cleanup);
+  }
+
+  handleSseStream(req, res, sessionId, extraHeaders = {}) {
+    this._attachSseStream(req, res, {
+      connectedPayload: { sessionId, time: new Date().toISOString() },
+      extraHeaders,
+      subscribe: (listener) => this.adapter.subscribeSessionEvents(sessionId, listener, { replay: 20 }),
+    });
+  }
+
+  handleGlobalSseStream(req, res, extraHeaders = {}) {
+    this._attachSseStream(req, res, {
+      connectedPayload: { scope: 'global', time: new Date().toISOString() },
+      extraHeaders,
+      subscribe: (listener) => (typeof this.adapter.subscribeGlobal === 'function'
+        ? this.adapter.subscribeGlobal(listener)
+        : this.adapter.subscribeSessionEvents('*', listener, { replay: 0 })),
+    });
   }
 
   async handleRequest(req, res) {
@@ -153,13 +278,53 @@ export class CommanderBridgeServer {
       if (!res.writableEnded) reqAbort.abort();
     });
 
+    const allowedOrigin = getAllowedCorsOrigin(req.headers.origin);
+    const corsHeaders = allowedOrigin
+      ? { 'Access-Control-Allow-Origin': allowedOrigin, Vary: 'Origin' }
+      : {};
+
     try {
+      if (!isAllowedLocalHost(req.headers.host)) {
+        return sendJson(res, 403, { ok: false, error: 'Forbidden: invalid Host header' });
+      }
+
       const method = (req.method || 'GET').toUpperCase();
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = url.pathname;
 
+      if (method === 'OPTIONS') {
+        if (req.headers.origin && !allowedOrigin) {
+          return sendJson(res, 403, { ok: false, error: 'Forbidden: CORS origin not allowed' });
+        }
+        res.writeHead(204, {
+          ...corsHeaders,
+          'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+          'Access-Control-Max-Age': '600',
+        });
+        res.end();
+        return;
+      }
+
       if (!isTokenValid(this.store.token, req.headers.authorization)) {
-        return sendJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid Bearer token' });
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid Bearer token' }, corsHeaders);
+      }
+
+      if (pathname !== '/v1/stream' && pathname !== '/v1/health') {
+        const rl = this._checkRateLimit();
+        if (!rl.allowed) {
+          return sendJson(
+            res,
+            429,
+            { ok: false, error: 'Too many requests; rate limit exceeded' },
+            { ...corsHeaders, 'Retry-After': String(rl.retryAfterSec) },
+          );
+        }
+      }
+
+      if (method === 'GET' && pathname === '/v1/stream') {
+        this.handleGlobalSseStream(req, res, corsHeaders);
+        return;
       }
 
       if (method === 'GET' && pathname === '/v1/health') {
@@ -307,6 +472,101 @@ export class CommanderBridgeServer {
         });
       }
 
+      if (method === 'GET' && pathname === '/v1/stats/export') {
+        const format = String(url.searchParams.get('format') || 'json').toLowerCase();
+        const report = this.adapter.exportStatsReport(format);
+        if (res.writableEnded || res.destroyed) return;
+        const isMd = format === 'markdown' || format === 'md';
+        res.writeHead(200, {
+          'Content-Type': isMd ? 'text/markdown; charset=utf-8' : 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(report, 'utf8'),
+          'Cache-Control': 'no-store',
+          ...corsHeaders,
+        });
+        res.end(report);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/update-status') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...this.adapter.getPluginUpdateStatus(),
+        }, corsHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/v1/queue') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...this.adapter.getQueueStatus(),
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/queue/pause') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...this.adapter.pauseQueue(),
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/queue/resume') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...this.adapter.resumeQueue(),
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/queue/priority') {
+        const body = await readJsonBody(req);
+        const result = this.adapter.setTaskPriority(body.sessionId, body.priority);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/v1/recovery') {
+        return sendJson(res, 200, {
+          ok: true,
+          candidates: this.adapter.getCrashRecovery(),
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/recovery/dismiss') {
+        const body = await readJsonBody(req);
+        const result = this.adapter.dismissCrashRecovery(body.sessionId);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/recovery/resume') {
+        const body = await readJsonBody(req);
+        const result = await this.adapter.resumeCrashedTask(body.sessionId);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/v1/templates') {
+        return sendJson(res, 200, {
+          ok: true,
+          templates: this.adapter.listTemplates(),
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/templates') {
+        const body = await readJsonBody(req);
+        const tpl = body?.template && typeof body.template === 'object' ? body.template : body;
+        const result = this.adapter.upsertTemplate(tpl);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      const tplDeleteMatch = pathname.match(/^\/v1\/templates\/([^/]+)$/);
+      if (method === 'DELETE' && tplDeleteMatch) {
+        const id = decodeURIComponent(tplDeleteMatch[1]);
+        const result = this.adapter.deleteTemplate(id);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/worktrees/merge') {
+        const body = await readJsonBody(req);
+        const result = this.adapter.mergeWorktree(body);
+        return sendJson(res, result?.ok === false ? 409 : 200, { ...result }, corsHeaders);
+      }
+
       if (method === 'POST' && pathname === '/v1/worktree/cleanup') {
         const body = await readJsonBody(req);
         const result = this.adapter.cleanupWorktree(body);
@@ -360,8 +620,13 @@ export class CommanderBridgeServer {
 
       if (method === 'POST' && pathname === '/v1/dispatch') {
         const body = await readJsonBody(req);
-        const result = await this.adapter.dispatchTask(body, reqAbort.signal);
-        return sendJson(res, 200, { ok: true, ...result });
+        const dispatchPayload = {
+          ...body,
+          ...(body?.templateId !== undefined ? { templateId: body.templateId } : {}),
+          ...(body?.priority !== undefined ? { priority: body.priority } : {}),
+        };
+        const result = await this.adapter.dispatchTask(dispatchPayload, reqAbort.signal);
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
       }
 
       if (method === 'POST' && pathname === '/v1/dispatch-batch') {
@@ -395,30 +660,34 @@ export class CommanderBridgeServer {
         const action = sessionMatch[2];
 
         if (method === 'GET' && action === 'stream') {
-          this.handleSseStream(req, res, sessionId);
+          this.handleSseStream(req, res, sessionId, corsHeaders);
           return;
         }
 
         if (method === 'GET' && action === 'logs') {
-          const limit = Number(url.searchParams.get('limit') || '40');
-          return sendJson(res, 200, { ok: true, sessionId, logs: this.adapter.getSessionLogs(sessionId, limit) });
+          const limit = clampQueryInt(url.searchParams.get('limit'), 40, 1, 200);
+          return sendJson(res, 200, { ok: true, sessionId, logs: this.adapter.getSessionLogs(sessionId, limit) }, corsHeaders);
         }
 
         if (method === 'GET' && action === 'status') {
           const state = await this.adapter.readSessionState(sessionId);
-          return sendJson(res, 200, { ok: true, ...state });
+          return sendJson(res, 200, { ok: true, ...state }, corsHeaders);
         }
 
         if (method === 'POST' && action === 'wait') {
           const body = await readJsonBody(req);
-          const result = await this.adapter.waitForSession(sessionId, { ...body, signal: reqAbort.signal });
-          return sendJson(res, 200, { ok: true, ...result });
+          const waitParams = { ...body, signal: reqAbort.signal };
+          if (waitParams.afterSeq !== undefined) {
+            waitParams.afterSeq = clampQueryInt(waitParams.afterSeq, -1, -1, Number.MAX_SAFE_INTEGER);
+          }
+          const result = await this.adapter.waitForSession(sessionId, waitParams);
+          return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
         }
 
         if (method === 'GET' && action === 'messages') {
-          const limit = Number(url.searchParams.get('limit') || '30');
+          const limit = clampQueryInt(url.searchParams.get('limit'), 30, 1, 200);
           const result = await this.adapter.getSessionMessages(sessionId, limit);
-          return sendJson(res, 200, { ok: true, ...result });
+          return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
         }
 
         if (method === 'POST' && action === 'cancel') {
@@ -434,9 +703,9 @@ export class CommanderBridgeServer {
         if (method === 'GET' && action === 'diff') {
           const rawFiles = url.searchParams.get('files') || '';
           const files = rawFiles ? rawFiles.split(',').map((s) => s.trim()).filter(Boolean) : [];
-          const maxChars = Number(url.searchParams.get('maxChars') || '16000');
+          const maxChars = clampQueryInt(url.searchParams.get('maxChars'), 16000, 1000, 200000);
           const result = this.adapter.getTaskDiff(sessionId, { files, maxChars });
-          return sendJson(res, 200, { ok: true, ...result });
+          return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
         }
 
         if (method === 'POST' && action === 'rollback') {

@@ -1,7 +1,9 @@
 import { CommanderBridgeServer } from './lib/bridge-server.js';
-import { DshAdapter } from './lib/dsh-adapter.js';
+import { DshAdapter, hasDoneMarker } from './lib/dsh-adapter.js';
 import { registerPanelRoutes } from './lib/panel-routes.js';
 import { CommanderStore, PLUGIN_ID } from './lib/store.js';
+
+export { hasDoneMarker };
 
 export const name = PLUGIN_ID;
 
@@ -12,6 +14,8 @@ function extractToolAndUsage(event) {
   let toolInc = 0;
   let inTok = 0;
   let outTok = 0;
+  let cacheReadTok = 0;
+  let cacheWriteTok = 0;
   let textSnippet = '';
   let fullText = '';
 
@@ -38,8 +42,19 @@ function extractToolAndUsage(event) {
   if (usage && typeof usage === 'object') {
     inTok = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0) || 0;
     outTok = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0) || 0;
+    cacheReadTok = Number(
+      usage.cacheReadTokens
+      ?? usage.cache_read_input_tokens
+      ?? usage.prompt_tokens_details?.cached_tokens
+      ?? 0,
+    ) || 0;
+    cacheWriteTok = Number(
+      usage.cacheWriteTokens
+      ?? usage.cache_creation_input_tokens
+      ?? 0,
+    ) || 0;
   }
-  return { toolName, toolInc, inTok, outTok, textSnippet, fullText };
+  return { toolName, toolInc, inTok, outTok, cacheReadTok, cacheWriteTok, textSnippet, fullText };
 }
 
 export function apply(ctx) {
@@ -64,9 +79,19 @@ export function apply(ctx) {
     logger?.error?.(`[dsh-commander] failed to start bridge server: ${String(err)}`);
   });
 
+  const eventDisposers = [];
+  const pendingTimers = new Set();
+  let disposed = false;
+
+  const trackListener = (disposer) => {
+    if (typeof disposer === 'function') {
+      eventDisposers.push(disposer);
+    }
+  };
+
   if (typeof ctx.on === 'function') {
-    ctx.on('agent/status', ({ agent, status }) => {
-      if (!agent?.id) return;
+    trackListener(ctx.on('agent/status', ({ agent, status }) => {
+      if (disposed || !agent?.id) return;
       const existing = store.getTask(agent.id);
       if (!existing) return;
       const nextStatus = status === 'running' ? 'running' : 'idle';
@@ -78,15 +103,19 @@ export function apply(ctx) {
           lastActivityAt: new Date().toISOString(),
         });
       }
-      if (nextStatus === 'idle' && store.config.autoContinueEnabled) {
-        setTimeout(() => {
+      if (nextStatus === 'idle' && store.config.autoContinueEnabled && !adapter.isSessionManaged?.(agent.id)) {
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          if (disposed || adapter.isSessionManaged?.(agent.id)) return;
           void adapter.checkAndAutoContinueBackground(agent.id);
         }, 1500);
+        timer.unref?.();
+        pendingTimers.add(timer);
       }
-    });
+    }));
 
-    ctx.on('agent/error', ({ agent, error }) => {
-      if (!agent?.id) return;
+    trackListener(ctx.on('agent/error', ({ agent, error }) => {
+      if (disposed || !agent?.id) return;
       const msg = error instanceof Error ? error.message : String(error);
       adapter.recordSessionError(agent.id, msg);
       const existing = store.getTask(agent.id);
@@ -96,9 +125,10 @@ export function apply(ctx) {
         status: 'error',
         lastError: msg.slice(0, 500),
       });
-    });
+    }));
 
-    ctx.on('session/event', (session, event) => {
+    trackListener(ctx.on('session/event', (session, event) => {
+      if (disposed) return;
       const sid = session?.id;
       if (!sid) return;
       const existing = store.getTask(sid);
@@ -110,8 +140,8 @@ export function apply(ctx) {
         return;
       }
       if (event?.type === 'assistant/message') {
-        const { toolName, toolInc, inTok, outTok, textSnippet, fullText } = extractToolAndUsage(event);
-        const sawDoneMarker = fullText.includes('[[TASK_DONE]]');
+        const { toolName, toolInc, inTok, outTok, cacheReadTok, cacheWriteTok, textSnippet, fullText } = extractToolAndUsage(event);
+        const sawDoneMarker = hasDoneMarker(fullText);
         const updated = store.touchTaskActivity(sid, {
           ...(toolName ? { lastToolName: toolName } : {}),
           ...(sawDoneMarker ? {
@@ -122,6 +152,8 @@ export function apply(ctx) {
           toolCallCount: (existing.toolCallCount || 0) + toolInc,
           inputTokens: (existing.inputTokens || 0) + inTok,
           outputTokens: (existing.outputTokens || 0) + outTok,
+          ...(cacheReadTok > 0 ? { cacheReadTokens: (existing.cacheReadTokens || 0) + cacheReadTok } : {}),
+          ...(cacheWriteTok > 0 ? { cacheWriteTokens: (existing.cacheWriteTokens || 0) + cacheWriteTok } : {}),
         });
         adapter.emitSessionEvent(sid, {
           type: toolName ? 'tool' : 'assistant',
@@ -129,13 +161,28 @@ export function apply(ctx) {
           toolCallCount: updated?.toolCallCount || 0,
           inputTokens: updated?.inputTokens || 0,
           outputTokens: updated?.outputTokens || 0,
+          cacheReadTokens: updated?.cacheReadTokens || 0,
+          cacheWriteTokens: updated?.cacheWriteTokens || 0,
           summary: toolName ? `调用工具 ${toolName}` : (textSnippet || '输出回复'),
         });
-        if (inTok > 0 || outTok > 0) {
+        if (inTok > 0 || outTok > 0 || cacheReadTok > 0 || cacheWriteTok > 0) {
           const mKey = existing.model?.provider && existing.model?.model
             ? `${existing.model.provider}/${existing.model.model}`
             : '';
-          store.recordMetric({ inputTokens: inTok, outputTokens: outTok, modelKey: mKey });
+          const projectKey = existing.cwd || existing.workspaceId || existing.title || '';
+          const usagePayload = {
+            inputTokens: inTok,
+            outputTokens: outTok,
+            cacheReadTokens: cacheReadTok,
+            cacheWriteTokens: cacheWriteTok,
+            modelKey: mKey,
+            projectKey,
+          };
+          if (typeof store.recordUsage === 'function') {
+            store.recordUsage(usagePayload);
+          } else {
+            store.recordMetric(usagePayload);
+          }
         }
         if (updated && store.config.budgetGuardEnabled) {
           void adapter.enforceBudgetIfNeeded(sid);
@@ -147,10 +194,19 @@ export function apply(ctx) {
           summary: event?.type || 'activity',
         });
       }
-    });
+    }));
   }
 
   ctx.effect(() => () => {
+    disposed = true;
+    for (const timer of pendingTimers) {
+      clearTimeout(timer);
+    }
+    pendingTimers.clear();
+    for (const disposeListener of eventDisposers) {
+      try { disposeListener(); } catch { /* ignore */ }
+    }
+    eventDisposers.length = 0;
     adapter.dispose();
     void bridge.stop();
   }, 'dsh-commander: stop local bridge');
