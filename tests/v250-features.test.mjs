@@ -401,3 +401,16 @@ describe('v2.5.0 bridge security, SSE stop safety, and panel validation', () => 
     }
   });
 });
+
+describe('panel SSE live refresh regression', () => {
+  it('subscribes to session and activity SSE events, keeps safety poll on open, and ticks running elapsedSec', () => {
+    const clientSrc = fs.readFileSync(
+      path.resolve('dsh-plugin/lib/client.js'),
+      'utf8',
+    );
+    assert.match(clientSrc, /\['state',\s*'live',\s*'task',\s*'session',\s*'activity',\s*'queue',\s*'update',\s*'recovery'\]/);
+    assert.match(clientSrc, /es\.onopen\s*=\s*\(\)\s*=>\s*\{[\s\S]*?startPolling\(10000\);[\s\S]*?void loadLiveState\(\);/);
+    assert.match(clientSrc, /hasRunning\s*=\s*\(state\?\.tasks\s*\|\|\s*\[\]\)\.some/);
+    assert.match(clientSrc, /tasksFetchedAt/);
+  });
+});

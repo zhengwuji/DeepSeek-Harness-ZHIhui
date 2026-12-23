@@ -546,6 +546,7 @@ window.__ModuleLoader__.load({
       const [projectChartMetric, setProjectChartMetric] = useState('tokens');
       const [healthTick, setHealthTick] = useState(0);
       const [healthFetchedAt, setHealthFetchedAt] = useState(Date.now());
+      const [tasksFetchedAt, setTasksFetchedAt] = useState(Date.now());
       const [editingTemplateId, setEditingTemplateId] = useState('');
       const [templateDraft, setTemplateDraft] = useState({
         name: '',
@@ -628,7 +629,9 @@ window.__ModuleLoader__.load({
         try {
           const data = await apiRequest(ROUTES.state);
           setState(data);
-          setHealthFetchedAt(Date.now());
+          const fetchedNow = Date.now();
+          setHealthFetchedAt(fetchedNow);
+          setTasksFetchedAt(fetchedNow);
           if (data.queue) setQueueInfo(data.queue);
           if (data.templates) setTemplates(normalizeTemplatesList(data.templates));
           if (data.crashRecovery) setRecoveryItems(normalizeRecoveryList(data.crashRecovery));
@@ -650,7 +653,9 @@ window.__ModuleLoader__.load({
         try {
           const live = await apiRequest(ROUTES.live);
           setState((prev) => (prev ? { ...prev, ...live } : live));
-          if (live.modelHealth) setHealthFetchedAt(Date.now());
+          const liveNow = Date.now();
+          if (live.modelHealth) setHealthFetchedAt(liveNow);
+          if (Array.isArray(live.tasks)) setTasksFetchedAt(liveNow);
           if (live.queue) setQueueInfo(live.queue);
           if (live.crashRecovery) setRecoveryItems(normalizeRecoveryList(live.crashRecovery));
           if (live.updateStatus) setUpdateStatus(live.updateStatus);
@@ -678,6 +683,7 @@ window.__ModuleLoader__.load({
         let disposed = false;
         let es = null;
         let pollTimer = null;
+        let pollIntervalMs = 0;
         let reconnectTimer = null;
 
         const scheduleLiveRefresh = () => {
@@ -688,11 +694,14 @@ window.__ModuleLoader__.load({
           }, 220);
         };
 
-        const startPolling = () => {
-          if (pollTimer || disposed) return;
+        const startPolling = (intervalMs = 5000) => {
+          if (pollTimer && pollIntervalMs === intervalMs) return;
+          stopPolling();
+          if (disposed) return;
+          pollIntervalMs = intervalMs;
           pollTimer = setInterval(() => {
             if (!disposed) void loadLiveState();
-          }, 5000);
+          }, intervalMs);
         };
 
         const stopPolling = () => {
@@ -700,6 +709,7 @@ window.__ModuleLoader__.load({
             clearInterval(pollTimer);
             pollTimer = null;
           }
+          pollIntervalMs = 0;
         };
 
         const handleSsePayload = (ev) => {
@@ -712,7 +722,9 @@ window.__ModuleLoader__.load({
             if (payload && typeof payload === 'object') {
               if (payload.tasks || payload.concurrency || payload.modelHealth || payload.stats || payload.worktrees || payload.checkpoints) {
                 setState((prev) => (prev ? { ...prev, ...payload } : payload));
-                if (payload.modelHealth) setHealthFetchedAt(Date.now());
+                const evtNow = Date.now();
+                if (payload.modelHealth) setHealthFetchedAt(evtNow);
+                if (Array.isArray(payload.tasks)) setTasksFetchedAt(evtNow);
               }
               if (payload.queue) setQueueInfo(payload.queue);
               if (payload.crashRecovery) setRecoveryItems(normalizeRecoveryList(payload.crashRecovery));
@@ -731,7 +743,7 @@ window.__ModuleLoader__.load({
         const connectSse = () => {
           if (disposed || typeof EventSource === 'undefined') {
             setSseStatus('fallback');
-            startPolling();
+            startPolling(5000);
             return;
           }
           try {
@@ -739,10 +751,12 @@ window.__ModuleLoader__.load({
             es.onopen = () => {
               if (disposed) return;
               setSseStatus('connected');
-              stopPolling();
+              // Keep a low-frequency safety poll so quiet/stuck transitions never freeze the UI
+              startPolling(10000);
+              void loadLiveState();
             };
             es.onmessage = handleSsePayload;
-            ['state', 'live', 'task', 'queue', 'update', 'recovery'].forEach((evtName) => {
+            ['state', 'live', 'task', 'session', 'activity', 'queue', 'update', 'recovery'].forEach((evtName) => {
               es.addEventListener(evtName, handleSsePayload);
             });
             es.onerror = () => {
@@ -750,7 +764,7 @@ window.__ModuleLoader__.load({
               setSseStatus('fallback');
               try { es.close(); } catch { /* ignore */ }
               es = null;
-              startPolling();
+              startPolling(5000);
               if (!reconnectTimer) {
                 reconnectTimer = setTimeout(() => {
                   reconnectTimer = null;
@@ -760,7 +774,7 @@ window.__ModuleLoader__.load({
             };
           } catch {
             setSseStatus('fallback');
-            startPolling();
+            startPolling(5000);
           }
         };
 
@@ -785,13 +799,17 @@ window.__ModuleLoader__.load({
         };
       }, [loadFullState, loadLiveState]);
 
-      // Live countdown tick while any model circuit-breaker is open
+      // Live countdown/elapsed tick while any model circuit-breaker is open or any task is running
       useEffect(() => {
         const hasOpen = (state?.modelHealth?.items || []).some((x) => (x.state || (x.coolingDown ? 'open' : 'closed')) === 'open' && (x.remainingSec || 0) > 0);
-        if (!hasOpen) return () => {};
-        const id = setInterval(() => setHealthTick((n) => n + 1), 1000);
+        const hasRunning = (state?.tasks || []).some((t) => t.status === 'running');
+        if (!hasOpen && !hasRunning) return () => {};
+        const id = setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          setHealthTick((n) => n + 1);
+        }, 1000);
         return () => clearInterval(id);
-      }, [state?.modelHealth]);
+      }, [state?.modelHealth, state?.tasks]);
 
       // Refresh expanded logs only while the Tasks tab is active
       useEffect(() => {
@@ -2162,7 +2180,9 @@ window.__ModuleLoader__.load({
                     ),
                     h('div', { className: 'dc-meta' },
                       h('span', null, `模型：${formatModel(task.model)}`),
-                      h('span', null, `耗时：${formatDuration(task.elapsedSec)}`),
+                      h('span', null, `耗时：${formatDuration(task.status === 'running'
+                        ? Math.max(0, (Number(task.elapsedSec) || 0) + Math.max(0, Math.floor((Date.now() - tasksFetchedAt) / 1000)))
+                        : task.elapsedSec)}`),
                       h('span', null, `工具：${task.toolCallCount || 0}${task.lastToolName ? ` (${task.lastToolName})` : ''}`),
                       h('span', null, `Token：${formatTokens((task.inputTokens || 0) + (task.outputTokens || 0))}`),
                       task.cwd ? h('span', null, `目录：${task.cwd}`) : null,
