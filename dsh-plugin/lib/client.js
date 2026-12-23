@@ -1,5 +1,5 @@
 /**
- * DSH Commander v2.4.0 浏览器端 UI（零构建产物）。
+ * DSH Commander v2 浏览器端 UI（零构建产物）。
  * - 左侧栏「指挥中心」（sidebar.panellist + main，4-Tab 模块化界面）
  * - 插件页行内配置卡片（plugins.row.config）
  */
@@ -51,9 +51,12 @@ window.__ModuleLoader__.load({
       updateStatus: '/api/dsh-commander.update-status',
       installClient: '/api/dsh-commander.install-client',
       testNotify: '/api/dsh-commander.test-notify',
+      testWebhook: '/api/dsh-commander.test-webhook',
+      archive: '/api/dsh-commander.archive',
+      promoteTask: '/api/dsh-commander.promote-task',
     });
 
-    const STYLE_ID = 'dsh-commander-styles-v24';
+    const STYLE_ID = 'dsh-commander-styles';
     const CSS_TEXT = `
 .dc-page {
   height: 100%;
@@ -288,6 +291,19 @@ window.__ModuleLoader__.load({
 }
 .dc-conflict-file { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #dc2626; word-break: break-all; }
 .dc-charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; }
+.dc-timeline { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.dc-tl-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: rgba(128,128,128,0.14); gap: 1px; }
+.dc-tl-seg { height: 100%; min-width: 3px; }
+.dc-tl-queued { background: #94a3b8; }
+.dc-tl-running { background: #2563eb; }
+.dc-tl-waiting_input { background: #f59e0b; }
+.dc-tl-verifying { background: #0891b2; }
+.dc-tl-rework { background: #ea580c; }
+.dc-tl-done { background: #16a34a; }
+.dc-tl-error { background: #dc2626; }
+.dc-tl-cancelled { background: #64748b; }
+.dc-tl-budget_tripped { background: #9333ea; }
+.dc-tl-legend { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11px; color: var(--dsw-alias-label-secondary, #646a73); }
 `;
 
     function ensureStyles() {
@@ -311,6 +327,15 @@ window.__ModuleLoader__.load({
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       return data;
+    }
+
+    function formatVersionLabel(raw) {
+      const s = String(raw || '').trim();
+      if (!s) return 'v1';
+      if (/^v\d+$/i.test(s)) return `v${s.slice(1)}`;
+      const semverMatch = s.match(/^v?(\d+)\.0\.0$/i);
+      if (semverMatch) return `v${semverMatch[1]}`;
+      return s.startsWith('v') ? s : `v${s}`;
     }
 
     function formatModel(m) {
@@ -548,6 +573,10 @@ window.__ModuleLoader__.load({
       const [healthFetchedAt, setHealthFetchedAt] = useState(Date.now());
       const [tasksFetchedAt, setTasksFetchedAt] = useState(Date.now());
       const [editingTemplateId, setEditingTemplateId] = useState('');
+      const [archiveQuery, setArchiveQuery] = useState('');
+      const [archiveResults, setArchiveResults] = useState({ total: 0, items: [], loaded: false });
+      const [archiveBusy, setArchiveBusy] = useState(false);
+      const [webhookBusy, setWebhookBusy] = useState(false);
       const [templateDraft, setTemplateDraft] = useState({
         name: '',
         description: '',
@@ -587,10 +616,22 @@ window.__ModuleLoader__.load({
           autoContinueEnabled: cfg.autoContinueEnabled !== false,
           autoVerifyEnabled: cfg.autoVerifyEnabled !== false,
           defaultVerifyCommand: cfg.defaultVerifyCommand || '',
+          fastVerifyCommand: cfg.fastVerifyCommand || '',
+          fullVerifyCommand: cfg.fullVerifyCommand || '',
+          safetyGuardEnabled: Boolean(cfg.safetyGuardEnabled),
+          safetyMode: cfg.safetyMode === 'block' ? 'block' : 'warn',
+          blockedPathGlobs: Array.isArray(cfg.blockedPathGlobs) ? cfg.blockedPathGlobs : [],
+          blockedPathGlobsText: Array.isArray(cfg.blockedPathGlobs) ? cfg.blockedPathGlobs.join(', ') : '',
+          maxChangedFiles: Number(cfg.maxChangedFiles) || 0,
           budgetGuardEnabled: Boolean(cfg.budgetGuardEnabled),
           workspaceSerialLock: cfg.workspaceSerialLock !== false,
           desktopNotificationsEnabled: cfg.desktopNotificationsEnabled !== false,
           notifySound: Boolean(cfg.notifySound),
+          webhookEnabled: Boolean(cfg.webhookEnabled),
+          webhookType: cfg.webhookType || 'generic',
+          webhookUrl: cfg.webhookUrl || '',
+          webhookSecret: cfg.webhookSecret || '',
+          webhookTelegramChatId: cfg.webhookTelegramChatId || '',
           modelPricing: cfg.modelPricing || {},
           workspaceProfiles: Array.isArray(cfg.workspaceProfiles) ? cfg.workspaceProfiles : [],
           commanderWorkflowPrompt: cfg.commanderWorkflowPrompt || '',
@@ -603,6 +644,7 @@ window.__ModuleLoader__.load({
           maxAutoContinues: toNumDraft(cfg.maxAutoContinues, 5),
           maxVerifyRetries: toNumDraft(cfg.maxVerifyRetries, 2),
           verifyTimeoutSec: toNumDraft(cfg.verifyTimeoutSec, 120),
+          maxChangedFiles: toNumDraft(cfg.maxChangedFiles, 0),
           maxTaskTokens: toNumDraft(cfg.maxTaskTokens, 500000),
           maxTaskTurns: toNumDraft(cfg.maxTaskTurns, 12),
           maxTaskDurationMin: toNumDraft(cfg.maxTaskDurationMin, 45),
@@ -865,11 +907,16 @@ window.__ModuleLoader__.load({
         try {
           const payload = {
             ...draft,
+            blockedPathGlobs: String(draft.blockedPathGlobsText ?? (Array.isArray(draft.blockedPathGlobs) ? draft.blockedPathGlobs.join(',') : ''))
+              .split(/[,\r\n]+/)
+              .map((s) => s.trim())
+              .filter(Boolean),
             checkpointMaxCount: parseNumDraft(numInputs.checkpointMaxCount, 20, 1),
             checkpointMaxTotalMb: parseNumDraft(numInputs.checkpointMaxTotalMb, 200, 20),
             maxAutoContinues: parseNumDraft(numInputs.maxAutoContinues, 5, 0),
             maxVerifyRetries: parseNumDraft(numInputs.maxVerifyRetries, 2, 0),
             verifyTimeoutSec: parseNumDraft(numInputs.verifyTimeoutSec, 120, 10),
+            maxChangedFiles: parseNumDraft(numInputs.maxChangedFiles, 0, 0),
             maxTaskTokens: parseNumDraft(numInputs.maxTaskTokens, 500000, 0),
             maxTaskTurns: parseNumDraft(numInputs.maxTaskTurns, 12, 0),
             maxTaskDurationMin: parseNumDraft(numInputs.maxTaskDurationMin, 45, 0),
@@ -1102,6 +1149,60 @@ window.__ModuleLoader__.load({
           showToast(res.sent ? '已发送测试横幅通知（请看桌面右下角）' : `通知未发送：${res.reason || '未知'}`, !res.sent);
         } catch (err) {
           showToast(`通知测试失败：${err.message}`, true);
+        }
+      };
+
+      const handleTestWebhook = async () => {
+        if (!draft?.webhookUrl?.trim()) {
+          showToast('请先填写 Webhook URL', true);
+          return;
+        }
+        setWebhookBusy(true);
+        try {
+          const res = await apiRequest(ROUTES.testWebhook, {
+            method: 'POST',
+            body: JSON.stringify({
+              webhookType: draft.webhookType || 'generic',
+              webhookUrl: draft.webhookUrl.trim(),
+              webhookSecret: draft.webhookSecret || '',
+              webhookTelegramChatId: draft.webhookTelegramChatId || '',
+            }),
+          });
+          showToast(res.sent ? `Webhook 测试成功（HTTP ${res.statusCode || 200}）` : `Webhook 测试失败：${res.error || res.reason || '未知'}`, !res.sent);
+        } catch (err) {
+          showToast(`Webhook 测试失败：${err.message}`, true);
+        } finally {
+          setWebhookBusy(false);
+        }
+      };
+
+      const handleSearchArchive = async (qOverride) => {
+        const q = qOverride !== undefined ? qOverride : archiveQuery;
+        setArchiveBusy(true);
+        try {
+          const url = `${ROUTES.archive}?query=${encodeURIComponent(q.trim())}&limit=30`;
+          const res = await apiRequest(url);
+          setArchiveResults({ total: res.total || 0, items: res.items || [], loaded: true });
+        } catch (err) {
+          showToast(`冷归档查询失败：${err.message}`, true);
+        } finally {
+          setArchiveBusy(false);
+        }
+      };
+
+      const handlePromoteTask = async (sessionId, target) => {
+        try {
+          const res = await apiRequest(ROUTES.promoteTask, {
+            method: 'POST',
+            body: JSON.stringify({ sessionId, target }),
+          });
+          if (target === 'template') showToast(`已沉淀为模板：${res.template?.name || ''}`);
+          else if (target === 'repo-file') showToast(`已写入项目配置：${res.file || '.dsh-commander.json'}`);
+          else showToast(`已保存为项目 Profile：${res.profile?.name || ''}`);
+          void loadLiveState();
+          void loadOptionalWave2();
+        } catch (err) {
+          showToast(`沉淀失败：${err.message}`, true);
         }
       };
 
@@ -1451,7 +1552,7 @@ window.__ModuleLoader__.load({
       }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
 
       if (loading || !state || !draft || !numInputs) {
-        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v2.4.0...');
+        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v2...');
       }
 
       const groups = state.catalog?.groups || [];
@@ -1622,7 +1723,7 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'dc-compact' },
           h('div', { className: 'dc-card' },
             h('div', { className: 'dc-card-title' },
-              h('span', null, 'DSH 指挥中心 v2.4.0'),
+              h('span', null, `DSH 指挥中心 ${formatVersionLabel(state.version)}`),
               h('div', { className: 'dc-row' },
                 h('span', { className: state.bridge?.running ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-err' },
                   state.bridge?.running ? `在线 127.0.0.1:${state.bridge.port}` : '未运行'),
@@ -1641,7 +1742,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'dc-title-group' },
               h('h2', { className: 'dc-title' },
                 'DSH 指挥中心',
-                h('span', { className: 'dc-badge' }, `v${state.version || '2.4.0'}`),
+                h('span', { className: 'dc-badge' }, formatVersionLabel(state.version)),
                 h('span', { className: state.bridge?.running ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-err' },
                   state.bridge?.running ? `● 桥接在线 127.0.0.1:${state.bridge.port}` : '● 桥接未运行'),
                 h('span', { className: sseStatus === 'connected' ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
@@ -1683,7 +1784,7 @@ window.__ModuleLoader__.load({
             activeUpdate && activeUpdate.updateAvailable ? h('div', { className: 'dc-card dc-card-info' },
               h('div', { className: 'dc-card-title' },
                 h('div', { className: 'dc-row' },
-                  h('span', null, `🆕 检测到插件新版本：${activeUpdate.runningVersion || state.version || '?'} → ${activeUpdate.diskVersion || '?'}`),
+                  h('span', null, `🆕 检测到插件新版本：${formatVersionLabel(activeUpdate.runningVersion || state.version)} → ${formatVersionLabel(activeUpdate.diskVersion)}`),
                   h('span', { className: activeUpdate.safeToRestart ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-warn' },
                     activeUpdate.safeToRestart ? '可安全重启' : '存在活跃任务，建议稍后重启'),
                 ),
@@ -2167,8 +2268,14 @@ window.__ModuleLoader__.load({
                         task.status !== 'running' && task.status !== 'budget-tripped'
                           ? h('button', { className: 'dc-btn dc-btn-sm dc-btn-warn', onClick: () => void handleNudge(task.sessionId) }, '催继续')
                           : null,
-                        task.verifyCommand || draft.defaultVerifyCommand
+                        task.verifyCommand || task.fastVerifyCommand || task.fullVerifyCommand || draft.defaultVerifyCommand
                           ? h('button', { className: 'dc-btn dc-btn-sm', onClick: () => void handleVerify(task.sessionId) }, '验收')
+                          : null,
+                        task.status !== 'running'
+                          ? h('button', { className: 'dc-btn dc-btn-sm', title: '沉淀为可复用模板', onClick: () => void handlePromoteTask(task.sessionId, 'template') }, '存模板')
+                          : null,
+                        task.status !== 'running' && task.cwd
+                          ? h('button', { className: 'dc-btn dc-btn-sm', title: '保存到项目 Profile', onClick: () => void handlePromoteTask(task.sessionId, 'profile') }, '存Profile')
                           : null,
                         task.checkpoint?.canRollback
                           ? h('button', { className: 'dc-btn dc-btn-sm dc-btn-danger', onClick: () => void handleRollback(task.sessionId, []) }, '全量回滚')
@@ -2189,6 +2296,25 @@ window.__ModuleLoader__.load({
                       task.updatedAt ? h('span', null, `更新：${formatTime(task.updatedAt)}`) : null,
                     ),
                     task.lastError ? h('div', { className: 'dc-sub', style: { color: '#dc2626' } }, `报错：${task.lastError}`) : null,
+                    task.safetyResult && !task.safetyResult.ok
+                      ? h('div', { className: 'dc-sub', style: { color: task.safetyResult.blocked ? '#dc2626' : '#b45309' } },
+                        `🛡 安全护栏（${task.safetyResult.blocked ? '已阻断' : '告警'}）：${(task.safetyResult.violations || []).join('；')}`)
+                      : null,
+                    Array.isArray(task.timelineSummary?.segments) && task.timelineSummary.segments.length > 0
+                      ? h('div', { className: 'dc-timeline' },
+                        h('div', { className: 'dc-tl-bar', title: task.timelineSummary.segments.map((s) => `${s.label} ${formatDuration(s.durationMs / 1000)}`).join(' → ') },
+                          task.timelineSummary.segments.map((s, si) => h('div', {
+                            key: `${s.phase}_${si}`,
+                            className: `dc-tl-seg dc-tl-${s.phase}`,
+                            style: { width: `${s.pct}%` },
+                            title: `${s.label}：${formatDuration(s.durationMs / 1000)}${s.note ? ` (${s.note})` : ''}`,
+                          })),
+                        ),
+                        h('div', { className: 'dc-tl-legend' },
+                          task.timelineSummary.segments.map((s, si) => h('span', { key: `lg_${si}` }, `${s.label} ${formatDuration(s.durationMs / 1000)}`)),
+                        ),
+                      )
+                      : null,
 
                     // Inline approval response bar if input-required
                     task.status === 'input-required' ? h('div', { className: 'dc-row' },
@@ -2280,6 +2406,41 @@ window.__ModuleLoader__.load({
               ),
               renderWorktreeList(),
             ) : null,
+
+            // Cold Archive Search Card
+            h('div', { className: 'dc-card' },
+              h('div', { className: 'dc-card-title' },
+                h('span', null, `历史冷归档检索（超出热列表 50 条的任务自动归档，当前 ${state.archiveStats?.count || 0} 条 · ${state.archiveStats?.sizeKb || 0} KB）`),
+                h('button', { className: 'dc-btn dc-btn-sm', disabled: archiveBusy, onClick: () => void handleSearchArchive() }, archiveBusy ? '查询中...' : '检索归档'),
+              ),
+              h('div', { className: 'dc-row' },
+                h('input', {
+                  className: 'dc-input',
+                  style: { flex: 1 },
+                  placeholder: '输入关键词搜索已归档任务标题 / sessionId / 目录...',
+                  value: archiveQuery,
+                  onChange: (e) => setArchiveQuery(e.target.value),
+                  onKeyDown: (e) => { if (e.key === 'Enter') void handleSearchArchive(); },
+                }),
+              ),
+              archiveResults.loaded
+                ? (archiveResults.items.length === 0
+                  ? h('div', { className: 'dc-sub' }, '未检索到匹配的冷归档任务。')
+                  : h('div', { className: 'dc-list' },
+                    archiveResults.items.map((row, idx) => h('div', { key: `${row.sessionId}_${idx}`, className: 'dc-item' },
+                      h('div', { className: 'dc-item-top' },
+                        h('span', { className: 'dc-item-title' }, row.title || row.sessionId),
+                        h('span', { className: 'dc-badge dc-badge-muted' }, row.status || 'archived'),
+                      ),
+                      h('div', { className: 'dc-meta' },
+                        h('span', null, `归档：${formatDateTime(row.archivedAt)}`),
+                        h('span', null, `Token：${formatTokens((row.inputTokens || 0) + (row.outputTokens || 0))}`),
+                        row.cwd ? h('span', null, `目录：${row.cwd}`) : null,
+                      ),
+                    )),
+                  ))
+                : null,
+            ),
           ) : null,
 
           // ================= TAB 3: MODELS & ROUTING =================
@@ -2518,6 +2679,13 @@ window.__ModuleLoader__.load({
                   h('input', { className: 'dc-input', placeholder: '例如 npm run build && npm test', value: draft.defaultVerifyCommand || '', onChange: (e) => updateDraft({ defaultVerifyCommand: e.target.value }) }),
                 ),
                 h('div', { className: 'dc-field' },
+                  h('label', { className: 'dc-label' }, '分层验收：快速命令（fast） / 完整命令（full）'),
+                  h('div', { className: 'dc-row' },
+                    h('input', { className: 'dc-input', placeholder: 'fast: 如 npm run lint', value: draft.fastVerifyCommand || '', onChange: (e) => updateDraft({ fastVerifyCommand: e.target.value }) }),
+                    h('input', { className: 'dc-input', placeholder: 'full: 如 npm test', value: draft.fullVerifyCommand || '', onChange: (e) => updateDraft({ fullVerifyCommand: e.target.value }) }),
+                  ),
+                ),
+                h('div', { className: 'dc-field' },
                   h('label', { className: 'dc-label' }, '验收失败自动打回次数 / 超时(秒)'),
                   h('div', { className: 'dc-row' },
                     h('input', { className: 'dc-input', type: 'number', value: numInputs.maxVerifyRetries, onChange: (e) => updateNumInput('maxVerifyRetries', e.target.value) }),
@@ -2552,6 +2720,59 @@ window.__ModuleLoader__.load({
                       h('option', { value: 'ungrouped' }, '保持未分组'),
                     ),
                     h('input', { className: 'dc-input', placeholder: '标题前缀(如 [AGY])', value: draft.autoTitlePrefix || '', onChange: (e) => updateDraft({ autoTitlePrefix: e.target.value }) }),
+                  ),
+                ),
+              ),
+            ),
+
+            // Safety Guard & Remote Webhook Card
+            h('div', { className: 'dc-card' },
+              h('div', { className: 'dc-card-title' },
+                h('span', null, '2b. 变更安全护栏 & 远程 Webhook 推送'),
+                h('button', { className: 'dc-btn dc-btn-sm', disabled: webhookBusy, onClick: () => void handleTestWebhook() }, webhookBusy ? '测试中...' : '发送测试 Webhook'),
+              ),
+              h('div', { className: 'dc-row' },
+                h('label', { className: 'dc-switch' }, h('input', { type: 'checkbox', checked: Boolean(draft.safetyGuardEnabled), onChange: (e) => updateDraft({ safetyGuardEnabled: e.target.checked }) }), '启用变更安全护栏'),
+                h('select', { className: 'dc-select', style: { maxWidth: 160 }, value: draft.safetyMode || 'warn', onChange: (e) => updateDraft({ safetyMode: e.target.value }) },
+                  h('option', { value: 'warn' }, '策略：仅告警 (warn)'),
+                  h('option', { value: 'block' }, '策略：阻断打回 (block)'),
+                ),
+                h('label', { className: 'dc-switch' }, h('input', { type: 'checkbox', checked: Boolean(draft.webhookEnabled), onChange: (e) => updateDraft({ webhookEnabled: e.target.checked }) }), '启用远程 Webhook 推送'),
+              ),
+              h('div', { className: 'dc-grid' },
+                h('div', { className: 'dc-field' },
+                  h('label', { className: 'dc-label' }, '禁改路径 Glob（逗号分隔，如 .env*,**/*.pem）'),
+                  h('input', {
+                    className: 'dc-input',
+                    placeholder: '.env*,**/*.pem,secrets/**',
+                    value: draft.blockedPathGlobsText ?? (Array.isArray(draft.blockedPathGlobs) ? draft.blockedPathGlobs.join(', ') : ''),
+                    onChange: (e) => updateDraft({ blockedPathGlobsText: e.target.value }),
+                  }),
+                ),
+                h('div', { className: 'dc-field' },
+                  h('label', { className: 'dc-label' }, '单任务最大改动文件数（0=不限）'),
+                  h('input', { className: 'dc-input', type: 'number', value: numInputs.maxChangedFiles, onChange: (e) => updateNumInput('maxChangedFiles', e.target.value) }),
+                ),
+                h('div', { className: 'dc-field' },
+                  h('label', { className: 'dc-label' }, 'Webhook 渠道与地址'),
+                  h('div', { className: 'dc-row' },
+                    h('select', { className: 'dc-select', style: { maxWidth: 130 }, value: draft.webhookType || 'generic', onChange: (e) => updateDraft({ webhookType: e.target.value }) },
+                      h('option', { value: 'generic' }, '通用 JSON'),
+                      h('option', { value: 'feishu' }, '飞书'),
+                      h('option', { value: 'dingtalk' }, '钉钉'),
+                      h('option', { value: 'wecom' }, '企业微信'),
+                      h('option', { value: 'telegram' }, 'Telegram'),
+                    ),
+                    h('input', { className: 'dc-input', placeholder: 'https://...', value: draft.webhookUrl || '', onChange: (e) => updateDraft({ webhookUrl: e.target.value }) }),
+                  ),
+                ),
+                h('div', { className: 'dc-field' },
+                  h('label', { className: 'dc-label' }, 'Webhook 签名密钥 / Telegram Chat ID（可选）'),
+                  h('div', { className: 'dc-row' },
+                    h('input', { className: 'dc-input', type: 'password', placeholder: 'Secret / 加签密钥', value: draft.webhookSecret || '', onChange: (e) => updateDraft({ webhookSecret: e.target.value }) }),
+                    draft.webhookType === 'telegram'
+                      ? h('input', { className: 'dc-input', placeholder: 'chat_id', value: draft.webhookTelegramChatId || '', onChange: (e) => updateDraft({ webhookTelegramChatId: e.target.value }) })
+                      : null,
                   ),
                 ),
               ),

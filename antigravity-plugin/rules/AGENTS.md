@@ -1,4 +1,4 @@
-# DSH Commander 协同开发规范 (v2.4.0)
+# DSH Commander 协同开发规范 (v2)
 
 当用户在 Antigravity 中要求由 DSH（DSH Desktop）进行产品开发、功能制作或代码实现时，始终遵循以下协同闭环：
 

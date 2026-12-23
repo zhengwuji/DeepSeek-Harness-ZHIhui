@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { globToRegExp } from './safety-guard.js';
 
 const IGNORE_DIRS = new Set([
   '.git',
@@ -28,6 +29,13 @@ const IGNORE_DIRS = new Set([
   '.cache',
 ]);
 
+const BLOBS_DIR_NAME = '_blobs';
+const DEFAULT_IGNORE_FILES = [
+  '*.log',
+  '*.tmp',
+  '.DS_Store',
+  'Thumbs.db',
+];
 const MAX_SCAN_FILES = 1500;
 const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_TOTAL_BYTES = 25 * 1024 * 1024;
@@ -103,10 +111,62 @@ function isLikelyBinary(buf) {
   return false;
 }
 
+function loadDshIgnoreMatchers(rootDir) {
+  const patterns = [...DEFAULT_IGNORE_FILES];
+  const ignoreFile = path.join(rootDir, '.dshignore');
+  if (fs.existsSync(ignoreFile)) {
+    try {
+      const text = fs.readFileSync(ignoreFile, 'utf8');
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        patterns.push(line);
+        if (patterns.length >= 200) break;
+      }
+    } catch {
+      // ignore unreadable .dshignore
+    }
+  }
+  return patterns.map((p) => globToRegExp(p)).filter(Boolean);
+}
+
+function isIgnoredByMatchers(relPath, matchers) {
+  for (const re of matchers) {
+    if (re.test(relPath)) return true;
+  }
+  return false;
+}
+
+function getBlobPath(checkpointsDir, sha1) {
+  return path.join(checkpointsDir, BLOBS_DIR_NAME, sha1.slice(0, 2), sha1);
+}
+
+function storeDedupBlob(checkpointsDir, srcPath, sha1) {
+  const hash = sha1 || hashFile(srcPath);
+  const dst = getBlobPath(checkpointsDir, hash);
+  if (!fs.existsSync(dst)) {
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(srcPath, dst);
+    return { sha1: hash, deduplicated: false };
+  }
+  return { sha1: hash, deduplicated: true };
+}
+
+function resolveSnapshotBackupFile(checkpointsDir, sessionId, meta, rel) {
+  const sha1 = meta?.blobs?.[rel];
+  if (sha1 && /^[0-9a-f]{40}$/i.test(sha1)) {
+    const blobPath = getBlobPath(checkpointsDir, sha1);
+    if (fs.existsSync(blobPath)) return blobPath;
+  }
+  return path.join(checkpointsDir, sessionId, 'files', rel);
+}
+
 function scanDirectoryManifest(rootDir) {
   const files = {};
   let count = 0;
   let truncated = false;
+  let ignoredCount = 0;
+  const ignoreMatchers = loadDshIgnoreMatchers(rootDir);
 
   const walk = (rel) => {
     if (truncated) return;
@@ -121,6 +181,10 @@ function scanDirectoryManifest(rootDir) {
       if (truncated) return;
       if (ent.isSymbolicLink()) continue;
       const childRel = rel ? `${rel}/${ent.name}` : ent.name;
+      if (isIgnoredByMatchers(childRel, ignoreMatchers)) {
+        ignoredCount += 1;
+        continue;
+      }
       if (ent.isDirectory()) {
         if (IGNORE_DIRS.has(ent.name)) continue;
         walk(childRel);
@@ -146,7 +210,7 @@ function scanDirectoryManifest(rootDir) {
   };
 
   if (rootDir && fs.existsSync(rootDir)) walk('');
-  return { files, truncated };
+  return { files, truncated, ignoredCount };
 }
 
 function parseGitStatusPorcelain(output) {
@@ -239,12 +303,14 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
     };
   }
 
-  // Non-git folder: manifest + bounded file backup
+  // Non-git folder: manifest + content-hash deduplicated blob backup (respects .dshignore)
   const manifest = scanDirectoryManifest(absCwd);
-  const backupRoot = path.join(cpDir, 'files');
   let copiedBytes = 0;
+  let uniqueBytes = 0;
+  let dedupSavedBytes = 0;
   let backupComplete = !manifest.truncated;
   const unbackedFiles = [];
+  const blobs = {};
 
   for (const [rel, info] of Object.entries(manifest.files)) {
     if (info.size > MAX_SNAPSHOT_FILE_BYTES || copiedBytes + info.size > MAX_SNAPSHOT_TOTAL_BYTES) {
@@ -253,11 +319,12 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
       continue;
     }
     const src = path.join(absCwd, rel);
-    const dst = path.join(backupRoot, rel);
     try {
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst);
+      const stored = storeDedupBlob(checkpointsDir, src, info.sha1);
+      blobs[rel] = stored.sha1;
       copiedBytes += info.size;
+      if (stored.deduplicated) dedupSavedBytes += info.size;
+      else uniqueBytes += info.size;
     } catch {
       backupComplete = false;
       unbackedFiles.push(rel);
@@ -266,23 +333,32 @@ export function createCheckpoint(cwd, sessionId, checkpointsDir) {
 
   const meta = {
     kind: 'snapshot',
+    dedupMode: 'blobs',
     cwd: absCwd,
     sessionId,
     createdAt,
     fileCount: Object.keys(manifest.files).length,
+    ignoredCount: manifest.ignoredCount || 0,
     copiedBytes,
+    uniqueBytes,
+    dedupSavedBytes,
     backupComplete,
     truncatedScan: manifest.truncated,
     unbackedFiles: unbackedFiles.slice(0, 100),
+    blobs,
     manifest: manifest.files,
     rolledBackAt: null,
   };
   fs.writeFileSync(path.join(cpDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
   return {
     kind: 'snapshot',
+    dedupMode: 'blobs',
     createdAt,
     fileCount: meta.fileCount,
+    ignoredCount: meta.ignoredCount,
     copiedBytes,
+    uniqueBytes,
+    dedupSavedBytes,
     backupComplete,
     partialWarning: backupComplete ? '' : '目录文件超过快照限额（>1500 文件或 >25MB），回滚仅能恢复已备份文件',
     canRollback: true,
@@ -757,9 +833,8 @@ export function computeUnifiedDiff(cwd, sessionId, checkpointsDir, options = {})
       }
     }
   } else {
-    const backupRoot = path.join(checkpointsDir, sessionId, 'files');
     for (const rel of selected) {
-      const before = readTextPreview(path.join(backupRoot, rel));
+      const before = readTextPreview(resolveSnapshotBackupFile(checkpointsDir, sessionId, meta, rel));
       const after = readTextPreview(path.join(targetCwd, rel));
       if (before.binary || after.binary) {
         chunks.push(`diff --git a/${rel} b/${rel}\nBinary files differ`);
@@ -914,7 +989,6 @@ export function rollbackCheckpoint(sessionId, checkpointsDir, options = {}) {
   }
 
   if (meta.kind === 'snapshot') {
-    const backupRoot = path.join(checkpointsDir, sessionId, 'files');
     let restoredCount = 0;
     let removedCount = 0;
     const skippedUnbacked = [];
@@ -950,7 +1024,7 @@ export function rollbackCheckpoint(sessionId, checkpointsDir, options = {}) {
     }
 
     for (const rel of targetRestore) {
-      const src = path.join(backupRoot, rel);
+      const src = resolveSnapshotBackupFile(checkpointsDir, sessionId, meta, rel);
       const dst = path.join(cwd, rel);
       if (fs.existsSync(src)) {
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -1006,12 +1080,59 @@ function computeDirSize(dirPath) {
   return total;
 }
 
-export function deleteCheckpoint(sessionId, checkpointsDir) {
-  if (!sessionId || !checkpointsDir) return false;
+function gcUnreferencedBlobs(checkpointsDir) {
+  const blobsRoot = path.join(checkpointsDir, BLOBS_DIR_NAME);
+  if (!fs.existsSync(blobsRoot)) return { removedBlobs: 0, freedBlobBytes: 0 };
+  const referenced = new Set();
+  try {
+    const entries = fs.readdirSync(checkpointsDir, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name === BLOBS_DIR_NAME) continue;
+      const meta = loadCheckpointMeta(ent.name, checkpointsDir);
+      if (meta?.blobs && typeof meta.blobs === 'object') {
+        for (const sha of Object.values(meta.blobs)) {
+          if (typeof sha === 'string' && sha) referenced.add(sha);
+        }
+      }
+    }
+  } catch {
+    return { removedBlobs: 0, freedBlobBytes: 0 };
+  }
+
+  let removedBlobs = 0;
+  let freedBlobBytes = 0;
+  try {
+    for (const sub of fs.readdirSync(blobsRoot, { withFileTypes: true })) {
+      if (!sub.isDirectory()) continue;
+      const subDir = path.join(blobsRoot, sub.name);
+      for (const f of fs.readdirSync(subDir, { withFileTypes: true })) {
+        if (!f.isFile()) continue;
+        if (referenced.has(f.name)) continue;
+        const full = path.join(subDir, f.name);
+        try {
+          const sz = fs.statSync(full).size;
+          fs.rmSync(full, { force: true });
+          removedBlobs += 1;
+          freedBlobBytes += sz;
+        } catch { /* ignore */ }
+      }
+      try {
+        if (fs.readdirSync(subDir).length === 0) fs.rmSync(subDir, { recursive: true, force: true });
+      } catch { /* ignore */ }
+    }
+  } catch {
+    // ignore
+  }
+  return { removedBlobs, freedBlobBytes };
+}
+
+export function deleteCheckpoint(sessionId, checkpointsDir, { skipBlobGc = false } = {}) {
+  if (!sessionId || !checkpointsDir || sessionId === BLOBS_DIR_NAME) return false;
   const cpDir = path.join(checkpointsDir, sessionId);
   if (!fs.existsSync(cpDir)) return false;
   try {
     fs.rmSync(cpDir, { recursive: true, force: true });
+    if (!skipBlobGc) gcUnreferencedBlobs(checkpointsDir);
     return true;
   } catch {
     return false;
@@ -1020,19 +1141,24 @@ export function deleteCheckpoint(sessionId, checkpointsDir) {
 
 export function getCheckpointsDiskUsage(checkpointsDir) {
   if (!checkpointsDir || !fs.existsSync(checkpointsDir)) {
-    return { count: 0, totalBytes: 0, totalMb: 0, items: [] };
+    return { count: 0, totalBytes: 0, totalMb: 0, blobsBytes: 0, items: [] };
   }
   const items = [];
   let totalBytes = 0;
+  let blobsBytes = 0;
   let entries = [];
   try {
     entries = fs.readdirSync(checkpointsDir, { withFileTypes: true });
   } catch {
-    return { count: 0, totalBytes: 0, totalMb: 0, items: [] };
+    return { count: 0, totalBytes: 0, totalMb: 0, blobsBytes: 0, items: [] };
   }
 
   for (const ent of entries) {
     if (!ent.isDirectory()) continue;
+    if (ent.name === BLOBS_DIR_NAME) {
+      blobsBytes = computeDirSize(path.join(checkpointsDir, ent.name));
+      continue;
+    }
     const cpDir = path.join(checkpointsDir, ent.name);
     const bytes = computeDirSize(cpDir);
     const meta = loadCheckpointMeta(ent.name, checkpointsDir);
@@ -1043,17 +1169,20 @@ export function getCheckpointsDiskUsage(checkpointsDir) {
     items.push({
       sessionId: ent.name,
       kind: meta?.kind || 'unknown',
+      dedupMode: meta?.dedupMode || '',
       cwd: meta?.cwd || '',
       createdAt,
       bytes,
     });
   }
 
+  totalBytes += blobsBytes;
   items.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   return {
     count: items.length,
     totalBytes,
     totalMb: Math.round((totalBytes / (1024 * 1024)) * 100) / 100,
+    blobsBytes,
     items,
   };
 }
@@ -1080,7 +1209,7 @@ export function gcCheckpoints(checkpointsDir, { maxCount = 20, maxTotalMb = 200,
   for (const item of oldestFirst) {
     if (remainingCount <= limitCount && remainingBytes <= maxBytes) break;
     if (keepSet.has(item.sessionId)) continue;
-    if (deleteCheckpoint(item.sessionId, checkpointsDir)) {
+    if (deleteCheckpoint(item.sessionId, checkpointsDir, { skipBlobGc: true })) {
       removedCount += 1;
       freedBytes += item.bytes;
       remainingCount -= 1;
@@ -1089,8 +1218,17 @@ export function gcCheckpoints(checkpointsDir, { maxCount = 20, maxTotalMb = 200,
     }
   }
 
+  const blobGc = removedCount > 0 || remainingBytes > maxBytes
+    ? gcUnreferencedBlobs(checkpointsDir)
+    : { removedBlobs: 0, freedBlobBytes: 0 };
+  if (blobGc.freedBlobBytes > 0) {
+    freedBytes += blobGc.freedBlobBytes;
+    remainingBytes = Math.max(0, remainingBytes - blobGc.freedBlobBytes);
+  }
+
   return {
     removedCount,
+    removedBlobs: blobGc.removedBlobs,
     freedBytes,
     freedMb: Math.round((freedBytes / (1024 * 1024)) * 100) / 100,
     remainingCount,

@@ -86,7 +86,7 @@ function listBackups() {
       try { mtimeMs = fs.statSync(fullPath).mtimeMs; } catch { /* ignore */ }
       return { name: ent.name, fullPath, mtimeMs };
     })
-    .sort((a, b) => b.name.localeCompare(a.name) || (b.mtimeMs - a.mtimeMs));
+    .sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.name.localeCompare(a.name));
 }
 
 function rotateBackups(keep = KEEP_BACKUPS) {

@@ -13,9 +13,13 @@ import {
   rollbackCheckpoint,
 } from './checkpoint.js';
 import { ModelCircuitBreaker, RECOVERABLE_UPSTREAM_RE, toModelKey } from './circuit-breaker.js';
+import { runDagPipeline, validateDagTasks } from './dag-scheduler.js';
 import { sendDesktopNotification } from './notifier.js';
+import { buildSafetyFailureFollowup, evaluateChangeSafety, normalizeSafetyGlobs } from './safety-guard.js';
 import { PLUGIN_ID, PLUGIN_VERSION, resolveMcpServerPath } from './store.js';
+import { appendTimelinePhase, summarizeTimeline } from './timeline.js';
 import { buildVerifyFailureFollowup, runVerifyCommand } from './verify-gate.js';
+import { sendWebhookNotification } from './webhook-notifier.js';
 import {
   createIsolatedWorktree,
   isGitWorkingTree,
@@ -300,8 +304,23 @@ export class DshAdapter {
     this.cancelledSessions = new Set();
     this.stalledNotified = new Set();
 
-    // Model health circuit breaker
+    // Model health circuit breaker (persisted to disk across restarts)
+    this._healthPersistTimer = null;
     this.circuitBreaker = new ModelCircuitBreaker();
+    try {
+      const savedHealth = this.store.loadModelHealthSnapshot?.();
+      if (savedHealth) this.circuitBreaker.load(savedHealth);
+    } catch { /* ignore corrupt health snapshot */ }
+    this.circuitBreaker.setChangeListener(() => {
+      if (this._healthPersistTimer) return;
+      this._healthPersistTimer = setTimeout(() => {
+        this._healthPersistTimer = null;
+        try {
+          this.store.saveModelHealthSnapshot?.(this.circuitBreaker.serialize());
+        } catch { /* ignore */ }
+      }, 250);
+      this._healthPersistTimer.unref?.();
+    });
 
     // Concurrency & per-workspace serial queue
     this.workspaceLocks = new Map(); // cwdKey -> Promise
@@ -342,6 +361,13 @@ export class DshAdapter {
       clearInterval(this._watchdogTimer);
       this._watchdogTimer = null;
     }
+    if (this._healthPersistTimer) {
+      clearTimeout(this._healthPersistTimer);
+      this._healthPersistTimer = null;
+    }
+    try {
+      this.store.saveModelHealthSnapshot?.(this.circuitBreaker.serialize());
+    } catch { /* ignore */ }
     const waiters = this.globalWaitQueue.splice(0, this.globalWaitQueue.length);
     this.queuedCount = 0;
     const disposeErr = Object.assign(new Error('DSH Commander adapter disposed'), { statusCode: 503 });
@@ -535,17 +561,133 @@ export class DshAdapter {
     this.emitSessionEvent(sessionId, { type: 'error', summary: msg.slice(0, 300) });
   }
 
-  notify(title, body, dedupeKey = '') {
+  notify(title, body, dedupeKey = '', webhookEvent = '', webhookMeta = null) {
     const cfg = this.store.config;
-    if (!cfg.desktopNotificationsEnabled) return;
-    void sendDesktopNotification({
-      title,
-      body,
-      silent: !cfg.notifySound,
+    if (cfg.desktopNotificationsEnabled) {
+      void sendDesktopNotification({
+        title,
+        body,
+        silent: !cfg.notifySound,
+        enabled: true,
+        dedupeKey,
+        logger: this.logger,
+      });
+    }
+    if (webhookEvent && cfg.webhookEnabled && cfg.webhookUrl) {
+      void sendWebhookNotification({
+        enabled: true,
+        type: cfg.webhookType,
+        url: cfg.webhookUrl,
+        secret: cfg.webhookSecret,
+        telegramChatId: cfg.webhookTelegramChatId,
+        events: cfg.webhookEvents,
+        event: webhookEvent,
+        title,
+        body,
+        sessionId: webhookMeta?.sessionId || '',
+        status: webhookMeta?.status || '',
+        project: webhookMeta?.project || '',
+        meta: webhookMeta,
+        logger: this.logger,
+      });
+    }
+  }
+
+  async testWebhook(override = {}) {
+    const cfg = this.store.config;
+    return await sendWebhookNotification({
       enabled: true,
-      dedupeKey,
+      force: true,
+      type: override.webhookType || cfg.webhookType || 'generic',
+      url: override.webhookUrl !== undefined ? override.webhookUrl : cfg.webhookUrl,
+      secret: override.webhookSecret !== undefined ? override.webhookSecret : cfg.webhookSecret,
+      telegramChatId: override.webhookTelegramChatId !== undefined ? override.webhookTelegramChatId : cfg.webhookTelegramChatId,
+      event: 'test',
+      title: 'Webhook 连接测试',
+      body: '远程消息推送已打通！待审批、验收失败、预算熔断及任务完成都会推送到这里。',
+      status: 'ok',
       logger: this.logger,
     });
+  }
+
+  _recordPhase(sessionId, phase, note = '', allowRepeat = false) {
+    const existing = this.store.getTask(sessionId);
+    if (!existing) return;
+    const timeline = appendTimelinePhase(existing.timeline, phase, { note, allowRepeat });
+    this.store.patchTaskInPlace(sessionId, { timeline });
+  }
+
+  getArchiveStats() {
+    return this.store.getArchiveStats?.() || { count: 0, sizeBytes: 0, sizeKb: 0 };
+  }
+
+  searchArchivedTasks(params = {}) {
+    return this.store.searchArchivedTasks?.(params) || { total: 0, items: [] };
+  }
+
+  promoteTask(sessionId, { target = 'template', id = '', name = '' } = {}) {
+    const task = this.store.getTask(sessionId);
+    if (!task) {
+      throw Object.assign(new Error(`Task not found for session "${sessionId}"`), { statusCode: 404 });
+    }
+    const mode = String(target || 'template').trim().toLowerCase();
+    if (mode === 'template') {
+      const tplId = (typeof id === 'string' && id.trim())
+        ? id.trim().slice(0, 48)
+        : `tpl_${Date.now().toString(36)}`;
+      const tplName = (typeof name === 'string' && name.trim())
+        ? name.trim().slice(0, 64)
+        : (task.title || sessionId).slice(0, 48);
+      const saved = this.store.upsertTemplate({
+        id: tplId,
+        name: tplName,
+        description: `由任务「${task.title || sessionId}」沉淀`,
+        promptPrefix: String(task.lastPrompt || '').slice(0, 600),
+        verifyCommand: task.verifyCommand || task.fastVerifyCommand || task.fullVerifyCommand || '',
+        permissionPreset: task.permissionPreset || '',
+        priority: task.priority || 0,
+      });
+      return { ok: true, target: 'template', template: saved };
+    }
+    if (mode === 'profile' || mode === 'repo-file') {
+      if (!task.cwd) {
+        throw Object.assign(new Error('Task has no cwd; cannot save as project profile'), { statusCode: 400 });
+      }
+      const profileData = {
+        name: (typeof name === 'string' && name.trim()) ? name.trim().slice(0, 48) : path.basename(task.cwd),
+        matchCwd: task.cwd,
+        workspaceId: task.workspaceId || '',
+        verifyCommand: task.verifyCommand || '',
+        fastVerifyCommand: task.fastVerifyCommand || '',
+        fullVerifyCommand: task.fullVerifyCommand || '',
+        verifyTimeoutSec: task.verifyTimeoutSec || 0,
+        permissionPreset: task.permissionPreset || '',
+        provider: task.model?.provider || '',
+        model: task.model?.model || '',
+        reasoningEffort: task.model?.reasoningEffort || '',
+      };
+      if (mode === 'repo-file') {
+        const repoFilePath = path.join(task.cwd, '.dsh-commander.json');
+        const existingRepo = fs.existsSync(repoFilePath)
+          ? (() => { try { return JSON.parse(fs.readFileSync(repoFilePath, 'utf8')); } catch { return {}; } })()
+          : {};
+        const merged = { ...existingRepo, ...profileData };
+        delete merged.matchCwd;
+        delete merged.workspaceId;
+        fs.writeFileSync(repoFilePath, JSON.stringify(merged, null, 2) + '\n', 'utf8');
+        return { ok: true, target: 'repo-file', file: repoFilePath, profile: merged };
+      }
+      const curProfiles = Array.isArray(this.store.config.workspaceProfiles) ? [...this.store.config.workspaceProfiles] : [];
+      const idx = curProfiles.findIndex((p) => p.matchCwd && normalizeWinPath(p.matchCwd) === normalizeWinPath(task.cwd));
+      if (idx >= 0) {
+        curProfiles[idx] = { ...curProfiles[idx], ...profileData };
+      } else {
+        curProfiles.push({ id: `prof_${Date.now().toString(36)}`, ...profileData });
+      }
+      this.store.saveConfig({ workspaceProfiles: curProfiles });
+      return { ok: true, target: 'profile', profile: curProfiles[idx >= 0 ? idx : curProfiles.length - 1] };
+    }
+    throw Object.assign(new Error(`Unsupported promote target: "${target}" (use template|profile|repo-file)`), { statusCode: 400 });
   }
 
   async testNotification() {
@@ -1238,8 +1380,15 @@ export class DshAdapter {
       });
       this.store.clearTaskActive?.(sessionId);
       this.store.recordMetric({ budgetTripped: 1, failed: 1, immediate: true });
+      this._recordPhase(sessionId, 'budget_tripped', check.reason);
       this.emitSessionEvent(sessionId, { type: 'budget-tripped', summary: check.reason });
-      this.notify('DSH 指挥中心 · 触发预算熔断', `任务「${task?.title || sessionId}」已自动暂停：${check.reason}`, `budget:${sessionId}`);
+      this.notify(
+        'DSH 指挥中心 · 触发预算熔断',
+        `任务「${task?.title || sessionId}」已自动暂停：${check.reason}`,
+        `budget:${sessionId}`,
+        'budget-tripped',
+        { sessionId, status: 'budget-tripped', project: task?.cwd || '' },
+      );
       return check;
     } finally {
       this.budgetGuardInFlight.delete(sessionId);
@@ -1417,90 +1566,113 @@ export class DshAdapter {
     }
     const wait = params?.wait !== false;
     const isolateWorktree = Boolean(params?.isolateWorktree);
+    const hasDag = rawTasks.some((t) => Array.isArray(t?.dependsOn) && t.dependsOn.length > 0);
+    // Validate DAG structure up front (duplicate ids, missing deps, cycles)
+    if (hasDag) {
+      validateDagTasks(rawTasks);
+    }
     const createdWorktrees = [];
 
-    const preparedTasks = rawTasks.map((item, index) => {
-      const mergedItem = { ...item, wait: item.wait ?? wait };
-      if (!isolateWorktree) {
-        return { index, item: mergedItem, worktree: null, isolated: false, fallbackReason: '' };
+    const executeOne = async (rawItem, index, upstream = null) => {
+      let mergedItem = { ...rawItem, wait: hasDag ? true : (rawItem.wait ?? wait) };
+      if (upstream && Object.keys(upstream).length > 0) {
+        const ctxLines = ['【前置依赖任务已完成上下文】'];
+        for (const [depId, depRes] of Object.entries(upstream)) {
+          const preview = String(depRes?.assistantText || depRes?.lastSummary || '').trim().slice(0, 600);
+          ctxLines.push(`- ${depId} (status=${depRes?.status || 'done'}${depRes?.cwd ? `, cwd=${depRes.cwd}` : ''}): ${preview || '已完成'}`);
+        }
+        mergedItem.prompt = `${ctxLines.join('\n')}\n\n${String(mergedItem.prompt || '')}`;
       }
-      if (!mergedItem.cwd) {
-        return { index, item: mergedItem, worktree: null, isolated: false, fallbackReason: 'missing-cwd' };
-      }
-      if (!isGitWorkingTree(mergedItem.cwd)) {
-        return { index, item: mergedItem, worktree: null, isolated: false, fallbackReason: 'not-a-git-repository' };
-      }
-      let wt = null;
-      try {
-        wt = createIsolatedWorktree(mergedItem.cwd, {
-          stateDir: this.store.stateDir,
-          label: mergedItem.title || `batch-${index + 1}`,
-        });
-        this.worktrees.set(wt.id, wt);
-        this.store.saveWorktreeMeta?.(wt);
-        createdWorktrees.push(wt);
-        return {
-          index,
-          item: { ...mergedItem, cwd: wt.taskCwd },
-          worktree: wt,
-          isolated: true,
-          fallbackReason: '',
-        };
-      } catch (err) {
-        if (wt?.worktreeRoot || wt?.id) {
+      let worktree = null;
+      let isolated = false;
+      let fallbackReason = '';
+      let worktreeError = '';
+      if (isolateWorktree) {
+        if (!mergedItem.cwd) {
+          fallbackReason = 'missing-cwd';
+        } else if (!isGitWorkingTree(mergedItem.cwd)) {
+          fallbackReason = 'not-a-git-repository';
+        } else {
           try {
-            removeIsolatedWorktree(wt, { deleteBranch: true, stateDir: this.store.stateDir });
-          } catch { /* ignore cleanup error */ }
-          if (wt.id) {
-            this.worktrees.delete(wt.id);
-            this.store.removeWorktreeMeta?.(wt.id);
+            worktree = createIsolatedWorktree(mergedItem.cwd, {
+              stateDir: this.store.stateDir,
+              label: mergedItem.title || `batch-${index + 1}`,
+            });
+            this.worktrees.set(worktree.id, worktree);
+            this.store.saveWorktreeMeta?.(worktree);
+            createdWorktrees.push(worktree);
+            mergedItem = { ...mergedItem, cwd: worktree.taskCwd };
+            isolated = true;
+          } catch (err) {
+            if (worktree?.worktreeRoot || worktree?.id) {
+              try {
+                removeIsolatedWorktree(worktree, { deleteBranch: true, stateDir: this.store.stateDir });
+              } catch { /* ignore cleanup error */ }
+              if (worktree.id) {
+                this.worktrees.delete(worktree.id);
+                this.store.removeWorktreeMeta?.(worktree.id);
+              }
+            }
+            const reason = err instanceof Error ? err.message : String(err);
+            fallbackReason = reason;
+            worktreeError = reason;
+            worktree = null;
           }
         }
-        const reason = err instanceof Error ? err.message : String(err);
+      }
+      try {
+        const res = await this.dispatchTask(mergedItem);
         return {
           index,
-          item: mergedItem,
-          worktree: null,
-          isolated: false,
-          fallbackReason: reason,
-          worktreeError: reason,
+          ok: true,
+          isolated: Boolean(isolated),
+          ...(fallbackReason ? { fallbackReason } : {}),
+          ...(worktree ? { worktree } : {}),
+          ...(worktreeError ? { worktreeError } : {}),
+          ...res,
+        };
+      } catch (err) {
+        return {
+          index,
+          ok: false,
+          isolated: Boolean(isolated),
+          ...(fallbackReason ? { fallbackReason } : {}),
+          title: mergedItem?.title || `task-${index + 1}`,
+          ...(worktree ? { worktree } : {}),
+          error: err instanceof Error ? err.message : String(err),
         };
       }
-    });
+    };
 
-    const settled = await Promise.all(
-      preparedTasks.map(async ({ index, item, worktree, isolated, fallbackReason, worktreeError }) => {
-        try {
-          const res = await this.dispatchTask(item);
-          return {
-            index,
-            ok: true,
-            isolated: Boolean(isolated),
-            ...(fallbackReason ? { fallbackReason } : {}),
-            ...(worktree ? { worktree } : {}),
-            ...(worktreeError ? { worktreeError } : {}),
-            ...res,
-          };
-        } catch (err) {
-          return {
-            index,
-            ok: false,
-            isolated: Boolean(isolated),
-            ...(fallbackReason ? { fallbackReason } : {}),
-            title: item?.title || `task-${index + 1}`,
-            ...(worktree ? { worktree } : {}),
-            error: err instanceof Error ? err.message : String(err),
-          };
-        }
-      }),
+    let settled;
+    let dagMeta = null;
+    if (hasDag) {
+      const dagRun = await runDagPipeline(
+        rawTasks,
+        (node, upstream) => executeOne(node.task, node.index, upstream),
+        { maxParallel: this.store.config.maxConcurrentTasks || 3 },
+      );
+      settled = dagRun.results;
+      dagMeta = { order: dagRun.order, stats: dagRun.stats };
+    } else {
+      settled = await Promise.all(rawTasks.map((item, index) => executeOne(item, index, null)));
+    }
+
+    const succeeded = settled.filter((r) => r.ok && !r.skipped && (!r.verifyResult || r.verifyResult.passed !== false)).length;
+    const failed = settled.length - succeeded;
+    this.notify(
+      'DSH 指挥中心 · 批量任务完成',
+      `共 ${settled.length} 个任务：成功 ${succeeded}，未通过/跳过 ${failed}${hasDag ? '（DAG 编排）' : ''}。`,
+      `batch:${Date.now()}`,
+      'batch-completed',
+      { status: failed === 0 ? 'succeeded' : 'partial', total: settled.length, succeeded, failed },
     );
-
-    const succeeded = settled.filter((r) => r.ok).length;
     return {
       total: settled.length,
       succeeded,
-      failed: settled.length - succeeded,
+      failed,
       isolateWorktree,
+      ...(dagMeta ? { dag: dagMeta } : {}),
       worktrees: createdWorktrees,
       concurrency: this.getConcurrencyStatus(),
       results: settled,
@@ -2016,12 +2188,29 @@ export class DshAdapter {
       appliedPreset = await this.applyPermissionToSession(sessionId, requestedPreset);
     }
 
-    // Resolve verifyCommand & verify settings (explicit > existing > profile > global)
+    // Resolve verifyCommand & tiered verify settings (explicit > existing > profile > global)
     const existingPre = this.store.getTask(sessionId);
     const verifyCommand = typeof params.verifyCommand === 'string'
       ? params.verifyCommand.trim()
       : (existingPre?.verifyCommand
         || (this.store.config.autoVerifyEnabled ? (profile?.verifyCommand || this.store.config.defaultVerifyCommand) : ''));
+    const fastVerifyCommand = typeof params.fastVerifyCommand === 'string'
+      ? params.fastVerifyCommand.trim()
+      : (existingPre?.fastVerifyCommand
+        || (this.store.config.autoVerifyEnabled ? (profile?.fastVerifyCommand || this.store.config.fastVerifyCommand || '') : ''));
+    const fullVerifyCommand = typeof params.fullVerifyCommand === 'string'
+      ? params.fullVerifyCommand.trim()
+      : (existingPre?.fullVerifyCommand
+        || (this.store.config.autoVerifyEnabled ? (profile?.fullVerifyCommand || this.store.config.fullVerifyCommand || '') : ''));
+    const blockedPathGlobs = params.blockedPathGlobs !== undefined
+      ? normalizeSafetyGlobs(params.blockedPathGlobs)
+      : (profile?.blockedPathGlobs?.length ? profile.blockedPathGlobs : (this.store.config.blockedPathGlobs || []));
+    const maxChangedFiles = params.maxChangedFiles !== undefined
+      ? Math.max(0, Math.floor(Number(params.maxChangedFiles) || 0))
+      : (profile && profile.maxChangedFiles >= 0 ? profile.maxChangedFiles : (this.store.config.maxChangedFiles || 0));
+    const safetyMode = (params.safetyMode === 'block' || params.safetyMode === 'warn')
+      ? params.safetyMode
+      : (profile?.safetyMode || this.store.config.safetyMode || 'warn');
     const effectiveVerifyTimeoutSec = profile?.verifyTimeoutSec > 0
       ? profile.verifyTimeoutSec
       : (this.store.config.verifyTimeoutSec || 120);
@@ -2177,8 +2366,16 @@ export class DshAdapter {
         escalatedModel: escalatedModel || Boolean(existingTask?.escalatedModel),
         permissionPreset: appliedPreset || existingTask?.permissionPreset || '',
         verifyCommand,
+        fastVerifyCommand,
+        fullVerifyCommand,
         verifyTimeoutSec: effectiveVerifyTimeoutSec,
         verifyBounces: createdNew ? 0 : (existingTask?.verifyBounces || 0),
+        blockedPathGlobs,
+        maxChangedFiles,
+        safetyMode,
+        timeline: appendTimelinePhase(existingTask?.timeline, createdNew ? 'running' : 'rework', {
+          note: createdNew ? '开始执行' : '追问/返工',
+        }),
         status: 'running',
         startedAt: createdNew && attempt === 0 ? nowIso : (existingTask?.startedAt || nowIso),
         lastActivityAt: nowIso,
@@ -2278,6 +2475,11 @@ export class DshAdapter {
           maxMessages: Number(params.maxMessages) || 50,
           autoContinue: params.autoContinue,
           verifyCommand,
+          fastVerifyCommand,
+          fullVerifyCommand,
+          blockedPathGlobs,
+          maxChangedFiles,
+          safetyMode,
           verifyTimeoutSec: effectiveVerifyTimeoutSec,
           maxVerifyRetries: effectiveMaxVerifyRetries,
           profile,
@@ -2490,6 +2692,22 @@ export class DshAdapter {
     const verifyCommand = typeof options.verifyCommand === 'string'
       ? options.verifyCommand.trim()
       : (existing?.verifyCommand || '');
+    const fastVerifyCommand = typeof options.fastVerifyCommand === 'string'
+      ? options.fastVerifyCommand.trim()
+      : (existing?.fastVerifyCommand || '');
+    const fullVerifyCommand = typeof options.fullVerifyCommand === 'string'
+      ? options.fullVerifyCommand.trim()
+      : (existing?.fullVerifyCommand || '');
+    const safetyGlobs = options.blockedPathGlobs !== undefined
+      ? normalizeSafetyGlobs(options.blockedPathGlobs)
+      : (existing?.blockedPathGlobs || this.store.config.blockedPathGlobs || []);
+    const safetyMaxFiles = options.maxChangedFiles !== undefined
+      ? Math.max(0, Math.floor(Number(options.maxChangedFiles) || 0))
+      : (existing?.maxChangedFiles ?? this.store.config.maxChangedFiles ?? 0);
+    const safetyMode = (options.safetyMode === 'block' || options.safetyMode === 'warn')
+      ? options.safetyMode
+      : (existing?.safetyMode || this.store.config.safetyMode || 'warn');
+    const safetyEnabled = Boolean(this.store.config.safetyGuardEnabled) || safetyGlobs.length > 0 || safetyMaxFiles > 0;
     const verifyTimeoutSec = Number(options.verifyTimeoutSec) || existing?.verifyTimeoutSec || this.store.config.verifyTimeoutSec || 120;
     const maxVerifyRetries = Number.isFinite(Number(options.maxVerifyRetries))
       ? Math.max(0, Math.min(5, Number(options.maxVerifyRetries)))
@@ -2587,12 +2805,19 @@ export class DshAdapter {
         if (status === 'input-required') {
           stoppedEarly = true;
           stopReason = 'input-required';
+          this._recordPhase(sessionId, 'waiting_input', '等待审批或输入');
           this.emitSessionEvent(sessionId, {
             type: 'input-required',
             pendingInput: state?.pendingInput || null,
             summary: '任务暂停，等待审批或输入',
           });
-          this.notify('DSH 指挥中心 · 需要确认', `任务「${existing?.title || sessionId}」暂停等待审批或输入，可在面板或通过 dsh_respond_input 远程批复。`, `input:${sessionId}`);
+          this.notify(
+            'DSH 指挥中心 · 需要确认',
+            `任务「${existing?.title || sessionId}」暂停等待审批或输入，可在面板或通过 dsh_respond_input 远程批复。`,
+            `input:${sessionId}`,
+            'input-required',
+            { sessionId, status: 'input-required', project: existing?.cwd || '' },
+          );
           break;
         }
 
@@ -2647,79 +2872,157 @@ export class DshAdapter {
           stoppedEarly = false;
         }
 
-        // Auto-Verify Gate
+        // Auto-Verify Gate (supports tiered fastVerifyCommand -> fullVerifyCommand, or legacy verifyCommand)
         const curTask = this.store.getTask(sessionId);
-        if (verifyCommand && curTask?.cwd && this.store.config.autoVerifyEnabled !== false) {
+        const verifyStages = [];
+        if (fastVerifyCommand) verifyStages.push({ tier: 'fast', command: fastVerifyCommand });
+        if (fullVerifyCommand) verifyStages.push({ tier: 'full', command: fullVerifyCommand });
+        if (verifyStages.length === 0 && verifyCommand) verifyStages.push({ tier: 'default', command: verifyCommand });
+
+        if (verifyStages.length > 0 && curTask?.cwd && this.store.config.autoVerifyEnabled !== false) {
           this.activeVerifySessions.add(sessionId);
-          let vRes;
+          this._recordPhase(sessionId, 'verifying', verifyStages.map((s) => s.tier).join('→'));
+          let vRes = null;
+          let failedTier = '';
+          const stageResults = [];
           try {
-            this.emitSessionEvent(sessionId, {
-              type: 'verify-start',
-              command: verifyCommand,
-              summary: `开始自动验收：${verifyCommand}`,
-            });
-            vRes = await runVerifyCommand(verifyCommand, curTask.cwd, verifyTimeoutSec);
+            for (const stage of verifyStages) {
+              const label = stage.tier === 'fast' ? '快速验收' : (stage.tier === 'full' ? '完整验收' : '自动验收');
+              this.emitSessionEvent(sessionId, {
+                type: 'verify-start',
+                tier: stage.tier,
+                command: stage.command,
+                summary: `开始${label}：${stage.command}`,
+              });
+              const r = await runVerifyCommand(stage.command, curTask.cwd, verifyTimeoutSec);
+              stageResults.push({ tier: stage.tier, ...r });
+              vRes = r;
+              this.emitSessionEvent(sessionId, {
+                type: 'verify-end',
+                tier: stage.tier,
+                passed: r.passed,
+                exitCode: r.exitCode,
+                durationMs: r.durationMs,
+                summary: r.passed
+                  ? `${label}通过 (${(r.durationMs / 1000).toFixed(1)}s)`
+                  : `${label}失败 (exit ${r.exitCode})`,
+              });
+              if (!r.passed) {
+                failedTier = stage.tier;
+                break;
+              }
+            }
           } finally {
             this.activeVerifySessions.delete(sessionId);
           }
           verifyRuns += 1;
-          verifyResult = { ...vRes, attempts: verifyRuns };
+          verifyResult = { ...vRes, attempts: verifyRuns, ...(stageResults.length > 1 || failedTier ? { stages: stageResults, failedTier } : {}) };
           this.store.upsertTask({ sessionId, verifyResult, verifyBounces });
-          this.emitSessionEvent(sessionId, {
-            type: 'verify-end',
-            passed: vRes.passed,
-            exitCode: vRes.exitCode,
-            durationMs: vRes.durationMs,
-            summary: vRes.passed
-              ? `自动验收通过 (${(vRes.durationMs / 1000).toFixed(1)}s)`
-              : `自动验收失败 (exit ${vRes.exitCode})`,
-          });
 
           if (vRes.passed) {
             this.store.recordMetric({ verifyPassed: 1 });
-            break;
-          }
-          this.store.recordMetric({ verifyFailed: 1 });
-
-          if (verifyBounces < maxVerifyRetries && (deadlineAt - Date.now()) > 15000) {
-            verifyBounces += 1;
-            const reasoningTarget = options.profile?.roleModels?.reasoning || this.store.config.roleModels?.reasoning;
-            if (this.store.config.autoEscalateOnRetry !== false && reasoningTarget) {
-              const escCandidates = [reasoningTarget, ...(this.store.config.fallbackModels || [])].filter(Boolean);
-              const { ordered: orderedEsc } = this.circuitBreaker.orderCandidates(escCandidates);
-              const escTarget = orderedEsc.find((c) => this.circuitBreaker.acquireProbe(toModelKey(c))) || null;
-              if (escTarget) {
-                try {
-                  const esc = await this.applyModelToSession(sessionId, escTarget);
-                  if (esc) {
-                    this.store.upsertTask({ sessionId, model: esc, escalatedModel: true });
+          } else {
+            this.store.recordMetric({ verifyFailed: 1 });
+            if (verifyBounces < maxVerifyRetries && (deadlineAt - Date.now()) > 15000) {
+              verifyBounces += 1;
+              this._recordPhase(sessionId, 'rework', `验收未通过(${failedTier || 'default'})，打回 #${verifyBounces}`, true);
+              const reasoningTarget = options.profile?.roleModels?.reasoning || this.store.config.roleModels?.reasoning;
+              if (this.store.config.autoEscalateOnRetry !== false && reasoningTarget) {
+                const escCandidates = [reasoningTarget, ...(this.store.config.fallbackModels || [])].filter(Boolean);
+                const { ordered: orderedEsc } = this.circuitBreaker.orderCandidates(escCandidates);
+                const escTarget = orderedEsc.find((c) => this.circuitBreaker.acquireProbe(toModelKey(c))) || null;
+                if (escTarget) {
+                  try {
+                    const esc = await this.applyModelToSession(sessionId, escTarget);
+                    if (esc) {
+                      this.store.upsertTask({ sessionId, model: esc, escalatedModel: true });
+                    }
+                  } catch (escErr) {
+                    this.circuitBreaker.recordFailure(toModelKey(escTarget), escErr instanceof Error ? escErr.message : String(escErr), this.store.config.modelCooldownSec ?? 240);
                   }
-                } catch (escErr) {
-                  this.circuitBreaker.recordFailure(toModelKey(escTarget), escErr instanceof Error ? escErr.message : String(escErr), this.store.config.modelCooldownSec ?? 240);
                 }
               }
+              this.logger?.info?.(`[dsh-commander] verify gate failed (retry ${verifyBounces}/${maxVerifyRetries}) on ${sessionId}; bouncing error log back to DSH`);
+              currentAfterSeq = state?.cursor ?? currentAfterSeq;
+              this.store.upsertTask({
+                sessionId,
+                status: 'running',
+                verifyBounces,
+                lastAfterSeq: currentAfterSeq,
+                turns: (this.store.getTask(sessionId)?.turns || 1) + 1,
+              });
+              const bouncePrompt = buildVerifyFailureFollowup(vRes, verifyBounces, maxVerifyRetries);
+              await this.sendPromptContentToSession(
+                sessionId,
+                [{ type: 'text', text: bouncePrompt }],
+                `verify_${randomUUID()}`,
+                'queue',
+              );
+              continue;
             }
-            this.logger?.info?.(`[dsh-commander] verify gate failed (retry ${verifyBounces}/${maxVerifyRetries}) on ${sessionId}; bouncing error log back to DSH`);
-            currentAfterSeq = state?.cursor ?? currentAfterSeq;
-            this.store.upsertTask({
-              sessionId,
-              status: 'running',
-              verifyBounces,
-              lastAfterSeq: currentAfterSeq,
-              turns: (this.store.getTask(sessionId)?.turns || 1) + 1,
-            });
-            const bouncePrompt = buildVerifyFailureFollowup(vRes, verifyBounces, maxVerifyRetries);
-            await this.sendPromptContentToSession(
-              sessionId,
-              [{ type: 'text', text: bouncePrompt }],
-              `verify_${randomUUID()}`,
-              'queue',
+            stopReason = 'verify-failed';
+            this.notify(
+              'DSH 指挥中心 · 自动验收未通过',
+              `任务「${curTask.title || sessionId}」验收命令失败（退出码 ${vRes.exitCode}），已交由指挥 AI 介入。`,
+              `verify:${sessionId}`,
+              'verify-failed',
+              { sessionId, status: 'verify-failed', project: curTask.cwd || '', exitCode: vRes.exitCode },
             );
-            continue;
+            break;
           }
-          stopReason = 'verify-failed';
-          this.notify('DSH 指挥中心 · 自动验收未通过', `任务「${curTask.title || sessionId}」验收命令失败（退出码 ${vRes.exitCode}），已交由指挥 AI 介入。`, `verify:${sessionId}`);
-          break;
+        }
+
+        // Safety Guard check (forbidden path globs / maxChangedFiles)
+        if (safetyEnabled && curTask?.cwd) {
+          let preChanges = null;
+          try {
+            preChanges = computeChanges(curTask.cwd, sessionId, this.store.checkpointsDir);
+          } catch { preChanges = null; }
+          if (preChanges?.available) {
+            const safetyRes = evaluateChangeSafety(preChanges, {
+              enabled: true,
+              mode: safetyMode,
+              blockedPathGlobs: safetyGlobs,
+              maxChangedFiles: safetyMaxFiles,
+            });
+            this.store.patchTaskInPlace(sessionId, { safetyResult: safetyRes });
+            if (!safetyRes.ok) {
+              this.emitSessionEvent(sessionId, {
+                type: 'safety-violation',
+                mode: safetyRes.mode,
+                summary: safetyRes.violations.join('；'),
+              });
+              if (safetyRes.blocked && verifyBounces < maxVerifyRetries && (deadlineAt - Date.now()) > 15000) {
+                verifyBounces += 1;
+                this._recordPhase(sessionId, 'rework', '安全护栏拦截，打回修正', true);
+                currentAfterSeq = state?.cursor ?? currentAfterSeq;
+                this.store.upsertTask({
+                  sessionId,
+                  status: 'running',
+                  verifyBounces,
+                  lastAfterSeq: currentAfterSeq,
+                  turns: (this.store.getTask(sessionId)?.turns || 1) + 1,
+                });
+                await this.sendPromptContentToSession(
+                  sessionId,
+                  [{ type: 'text', text: buildSafetyFailureFollowup(safetyRes) }],
+                  `safety_${randomUUID()}`,
+                  'queue',
+                );
+                continue;
+              }
+              if (safetyRes.blocked) {
+                stopReason = 'safety-blocked';
+                this.notify(
+                  'DSH 指挥中心 · 安全护栏拦截',
+                  `任务「${curTask.title || sessionId}」：${safetyRes.violations.join('；')}`,
+                  `safety:${sessionId}`,
+                  'verify-failed',
+                  { sessionId, status: 'safety-blocked', project: curTask.cwd || '' },
+                );
+              }
+            }
+          }
         }
 
         break;
@@ -2742,9 +3045,28 @@ export class DshAdapter {
     if (status !== 'running') {
       this.store.clearTaskActive?.(sessionId);
     }
+    const finalSafety = changes?.available && safetyEnabled
+      ? evaluateChangeSafety(changes, {
+        enabled: true,
+        mode: safetyMode,
+        blockedPathGlobs: safetyGlobs,
+        maxChangedFiles: safetyMaxFiles,
+      })
+      : (latestTask?.safetyResult || null);
+
     if (latestTask) {
       const mKey = toModelKey(latestTask.model);
-      if (status === 'idle' && !stoppedEarly && (!verifyResult || verifyResult.passed)) {
+      const terminalPhase = status === 'budget-tripped'
+        ? 'budget_tripped'
+        : (status === 'input-required'
+          ? 'waiting_input'
+          : (status === 'error'
+            ? 'error'
+            : (this.cancelledSessions.has(sessionId) ? 'cancelled' : 'done')));
+      if (status !== 'running') {
+        this._recordPhase(sessionId, terminalPhase, stopReason !== 'settled' ? stopReason : '');
+      }
+      if (status === 'idle' && !stoppedEarly && (!verifyResult || verifyResult.passed) && !finalSafety?.blocked) {
         this.store.recordMetric({
           succeeded: 1,
           durationSec: fullState?.liveProgress?.elapsedSec || 0,
@@ -2756,9 +3078,13 @@ export class DshAdapter {
           'DSH 指挥中心 · 任务已完成',
           `「${latestTask.title || sessionId}」已完工${changes?.totalChanged ? `（改动 ${changes.totalChanged} 个文件）` : ''}，等待验收。`,
           `done:${sessionId}`,
+          'task-completed',
+          { sessionId, status: 'idle', project: latestTask.cwd || '', totalChanged: changes?.totalChanged || 0 },
         );
       }
 
+      const refreshedForTimeline = this.store.getTask(sessionId);
+      const timeline = refreshedForTimeline?.timeline || latestTask.timeline || [];
       this.store.upsertTask({
         sessionId,
         status,
@@ -2769,6 +3095,9 @@ export class DshAdapter {
         budgetTripped,
         budgetTripReason,
         verifyResult: verifyResult || latestTask.verifyResult,
+        safetyResult: finalSafety,
+        timeline,
+        timelineSummary: summarizeTimeline(timeline, { isTerminal: status !== 'running' }),
         lastActivityAt: new Date().toISOString(),
         lastSummary: assistantText ? assistantText.slice(0, 500) : latestTask.lastSummary,
         changesSummary: changes?.available
@@ -2799,7 +3128,8 @@ export class DshAdapter {
       budgetTripped,
       budgetTripReason,
       verifyResult,
-      needsImmediateAction: stoppedEarly || status === 'input-required' || budgetTripped || (verifyResult && !verifyResult.passed),
+      safetyResult: finalSafety,
+      needsImmediateAction: stoppedEarly || status === 'input-required' || budgetTripped || (verifyResult && !verifyResult.passed) || Boolean(finalSafety?.blocked),
       assistantText,
       messageCount: Array.isArray(records) ? records.length : 0,
       truncated,

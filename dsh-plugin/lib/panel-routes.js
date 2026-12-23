@@ -32,6 +32,9 @@ export const PANEL_ROUTES = Object.freeze({
   dispatch: '/api/dsh-commander.dispatch',
   installClient: '/api/dsh-commander.install-client',
   testNotify: '/api/dsh-commander.test-notify',
+  testWebhook: '/api/dsh-commander.test-webhook',
+  archive: '/api/dsh-commander.archive',
+  promoteTask: '/api/dsh-commander.promote-task',
   worktreeCleanup: '/api/dsh-commander.worktree-cleanup',
   worktreeMerge: '/api/dsh-commander.worktree-merge',
   queue: '/api/dsh-commander.queue',
@@ -93,6 +96,7 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
       dshDefaultModel: adapter.getDshDefaultModel(),
       modelHealth: adapter.getModelHealth(),
       checkpoints: adapter.getCheckpointsStatus(),
+      archiveStats: adapter.getArchiveStats?.() || { count: 0, sizeBytes: 0, sizeKb: 0 },
       worktrees: adapter.listWorktrees(),
       queue: adapter.getQueueStatus?.(),
       crashRecovery: adapter.getCrashRecovery?.(),
@@ -708,6 +712,61 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
         return jsonResponse(200, { ok: true, ...res });
       } catch (err) {
         return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.testWebhook,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = await readBody(request);
+        const res = await adapter.testWebhook(body || {});
+        return jsonResponse(200, { ok: Boolean(res.sent), ...res });
+      } catch (err) {
+        return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.archive,
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const url = new URL(request.url, 'http://127.0.0.1');
+        const res = adapter.searchArchivedTasks({
+          query: url.searchParams.get('query') || '',
+          status: url.searchParams.get('status') || '',
+          project: url.searchParams.get('project') || '',
+          limit: Number(url.searchParams.get('limit')) || 50,
+        });
+        return jsonResponse(200, { ok: true, stats: adapter.getArchiveStats(), ...res });
+      } catch (err) {
+        return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.promoteTask,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = await readBody(request);
+        if (!body?.sessionId) return jsonResponse(400, { ok: false, error: 'sessionId is required' });
+        const res = adapter.promoteTask(body.sessionId, {
+          target: body.target || 'template',
+          id: body.id || '',
+          name: body.name || '',
+        });
+        return jsonResponse(200, { ok: true, ...res });
+      } catch (err) {
+        return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     },
   });

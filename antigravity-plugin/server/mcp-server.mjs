@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio server for DSH Commander (v2.5.0).
+ * Zero-dependency MCP stdio server for DSH Commander (v2).
  * Connects to the local DSH Desktop `dsh-commander` plugin bridge
  * via `%APPDATA%/dsh-desktop/harness/dsh-commander/bridge.json`.
  */
@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER_NAME = 'dsh-commander';
-const SERVER_VERSION = '2.5.0';
+const SERVER_VERSION = '2.0.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 const FALLBACK_WORKFLOW_PROMPT = [
@@ -296,6 +296,11 @@ const TOOLS = [
         role: { type: 'string', enum: ['coding', 'vision', 'reasoning'], description: '可选：按任务类型自动路由到用户绑定的角色模型。' },
         images: { type: 'array', items: { type: 'string' }, description: '可选：本地参考截图绝对路径数组（最多 4 张，支持 png/jpg/webp/gif）。' },
         verifyCommand: { type: 'string', description: '可选：DSH 完工后自动在后台无打扰执行的验收命令（如 npm run build && npm test），失败将把报错自动打回 DSH 修复。' },
+        fastVerifyCommand: { type: 'string', description: '可选：分层验收——快速检查命令（每轮优先执行，通过后再跑 fullVerifyCommand）。' },
+        fullVerifyCommand: { type: 'string', description: '可选：分层验收——完整检查命令（在 fastVerifyCommand 通过后执行）。' },
+        blockedPathGlobs: { type: 'array', items: { type: 'string' }, description: '可选：安全护栏——禁改路径 glob 列表（如 .env*、**/*.pem）。' },
+        maxChangedFiles: { type: 'integer', minimum: 0, description: '可选：安全护栏——单任务最大改动文件数上限（0 表示不限）。' },
+        safetyMode: { type: 'string', enum: ['warn', 'block'], description: '可选：安全护栏触发策略（warn 仅提醒，block 阻断并打回修复）。' },
         maxVerifyRetries: { type: 'number', description: '可选：验收失败自动打回 DSH 修复的最大次数（0-5，默认读 Profile 或面板配置）。' },
         wait: { type: 'boolean', description: '是否等待 DSH 执行并完成自动验收，默认 true。' },
         autoContinue: { type: 'boolean', description: '是否启用防中途偷停自动续推监工，默认 true。' },
@@ -314,7 +319,7 @@ const TOOLS = [
   {
     name: 'dsh_dispatch_batch',
     description:
-      '一次派发多个任务（最多 10 个）。不同目录并发执行，同目录默认串行排队防覆盖；设置 isolateWorktree=true 时可为同一 Git 仓库自动创建独立 worktree 并行开发与验收。',
+      '一次派发多个任务（最多 10 个）。支持 id + dependsOn DAG 依赖编排（自动拓扑校验、防成环、前置完成后解锁下游并传递摘要上下文）；不同目录并发执行，同目录默认串行排队防覆盖；设置 isolateWorktree=true 时可为同一 Git 仓库自动创建独立 worktree 并行开发与验收。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -326,6 +331,9 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
+              id: { type: 'string', description: '可选：DAG 节点唯一 ID（用于 dependsOn 引用）。' },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: '可选：前置依赖节点 ID 列表；全部成功后自动触发本任务。' },
+              allowOnFailure: { type: 'boolean', description: '可选：前置依赖失败时是否仍允许执行本任务，默认 false。' },
               prompt: { type: 'string' },
               cwd: { type: 'string' },
               workspaceId: { type: 'string' },
@@ -333,7 +341,12 @@ const TOOLS = [
               role: { type: 'string', enum: ['coding', 'vision', 'reasoning'] },
               images: { type: 'array', items: { type: 'string' } },
               verifyCommand: { type: 'string' },
+              fastVerifyCommand: { type: 'string' },
+              fullVerifyCommand: { type: 'string' },
               maxVerifyRetries: { type: 'number' },
+              blockedPathGlobs: { type: 'array', items: { type: 'string' } },
+              maxChangedFiles: { type: 'integer', minimum: 0 },
+              safetyMode: { type: 'string', enum: ['warn', 'block'] },
               autoContinue: { type: 'boolean' },
               permissionPreset: { type: 'string' },
               provider: { type: 'string' },
@@ -678,6 +691,49 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dsh_search_archive',
+    description: '检索从热列表淘汰到冷归档（tasks-archive.jsonl）的历史任务记录。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: '关键词（匹配标题、sessionId、目录或 prompt 预览）。' },
+        status: { type: 'string', description: '按状态筛选（如 idle / error / budget-tripped）。' },
+        project: { type: 'string', description: '按项目路径或工作区 ID 筛选。' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '返回最大条数，默认 50。' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_test_webhook',
+    description: '发送一条测试 Webhook 通知，验证通用/飞书/钉钉/企业微信/Telegram 远程推送配置是否连通。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        webhookType: { type: 'string', enum: ['generic', 'feishu', 'dingtalk', 'wecom', 'telegram'] },
+        webhookUrl: { type: 'string' },
+        webhookSecret: { type: 'string' },
+        webhookTelegramChatId: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_promote_task',
+    description: '将指定任务一键沉淀为可复用模板（template）、全局项目 Profile（profile）或项目根目录 .dsh-commander.json（repo-file）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '目标任务的会话 ID。' },
+        target: { type: 'string', enum: ['template', 'profile', 'repo-file'], description: '沉淀目标，默认 template。' },
+        id: { type: 'string', description: '可选：模板自定义 ID。' },
+        name: { type: 'string', description: '可选：模板或 Profile 名称。' },
+      },
+      required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 const PROMPTS = [
@@ -724,7 +780,13 @@ async function executeTool(name, args = {}, ctx = {}) {
       const payload = {
         prompt: args.prompt, cwd: args.cwd, workspaceId: args.workspaceId, title: args.title,
         role: args.role, images: args.images,
-        verifyCommand: args.verifyCommand, maxVerifyRetries: args.maxVerifyRetries,
+        verifyCommand: args.verifyCommand,
+        fastVerifyCommand: args.fastVerifyCommand,
+        fullVerifyCommand: args.fullVerifyCommand,
+        blockedPathGlobs: args.blockedPathGlobs,
+        maxChangedFiles: args.maxChangedFiles,
+        safetyMode: args.safetyMode,
+        maxVerifyRetries: args.maxVerifyRetries,
         permissionPreset: args.permissionPreset, provider: args.provider, model: args.model,
         reasoningEffort: args.reasoningEffort, wait, autoContinue: args.autoContinue,
         templateId: args.templateId,
@@ -997,6 +1059,34 @@ async function executeTool(name, args = {}, ctx = {}) {
     case 'dsh_export_report': {
       const format = args.format === 'markdown' ? 'markdown' : 'json';
       return await callBridge('GET', `/v1/stats/export?format=${encodeURIComponent(format)}`, undefined, 20000, signal);
+    }
+
+    case 'dsh_search_archive': {
+      const qs = new URLSearchParams();
+      if (args.query) qs.set('query', String(args.query));
+      if (args.status) qs.set('status', String(args.status));
+      if (args.project) qs.set('project', String(args.project));
+      if (args.limit) qs.set('limit', String(args.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : '';
+      return await callBridge('GET', `/v1/archive${suffix}`, undefined, 15000, signal);
+    }
+
+    case 'dsh_test_webhook': {
+      return await callBridge('POST', '/v1/webhook/test', {
+        ...(args.webhookType ? { webhookType: args.webhookType } : {}),
+        ...(args.webhookUrl !== undefined ? { webhookUrl: args.webhookUrl } : {}),
+        ...(args.webhookSecret !== undefined ? { webhookSecret: args.webhookSecret } : {}),
+        ...(args.webhookTelegramChatId !== undefined ? { webhookTelegramChatId: args.webhookTelegramChatId } : {}),
+      }, 15000, signal);
+    }
+
+    case 'dsh_promote_task': {
+      return await callBridge('POST', '/v1/task/promote', {
+        sessionId: args.sessionId,
+        target: args.target || 'template',
+        ...(args.id ? { id: args.id } : {}),
+        ...(args.name ? { name: args.name } : {}),
+      }, 15000, signal);
     }
 
     default:

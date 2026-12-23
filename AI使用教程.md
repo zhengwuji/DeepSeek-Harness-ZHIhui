@@ -1,4 +1,4 @@
-# DSH Commander (`dsh-commander` v2.5.0) — AI 协同使用教程
+# DSH Commander (`dsh-commander` v2) — AI 协同使用教程
 
 > 本文档面向接入本项目的 **外部 AI 助手 / Agent**（如 Antigravity、Claude Code、Codex、Cursor、Windsurf 或自研 Agent），帮助你快速接入并通过本机安全桥接指挥 **DSH Desktop** 完成开发、验收、审批、审核与交付闭环。
 
@@ -10,7 +10,7 @@
    - DSH Desktop 内运行的插件 `dsh-commander` 会启动一个仅监听本机回环地址的鉴权 HTTP/SSE 桥接服务（默认 `http://127.0.0.1:19731`，若端口被占用则自动回退到可用端口），并将端口与随机 Bearer Token 写入桥接文件：
      - Windows 默认路径：`%APPDATA%\dsh-desktop\harness\dsh-commander\bridge.json`
      - 可通过环境变量 `DSH_COMMANDER_BRIDGE_FILE` 覆盖该路径。
-   - 外部 AI 客户端通过零依赖 MCP stdio 服务 [`antigravity-plugin/server/mcp-server.mjs`](antigravity-plugin/server/mcp-server.mjs) 连接该桥接，共暴露 **22 个 MCP 工具** 与 **1 个 Prompt（`dsh_commander_workflow`）**；也支持直接读取 `bridge.json` 调用 `/v1/*` HTTP/SSE 接口。
+   - 外部 AI 客户端通过零依赖 MCP stdio 服务 [`antigravity-plugin/server/mcp-server.mjs`](antigravity-plugin/server/mcp-server.mjs) 连接该桥接，共暴露 **31 个 MCP 工具** 与 **1 个 Prompt（`dsh_commander_workflow`）**；也支持直接读取 `bridge.json` 调用 `/v1/*` HTTP/SSE 接口。
 
 2. **前提检查**：
    - 确保本机 **DSH Desktop** 已启动且 `dsh-commander` 插件处于启用状态。
@@ -98,7 +98,7 @@
 
 ---
 
-## 五、28 个 MCP 工具速查表
+## 五、31 个 MCP 工具速查表
 
 ### 1. 状态、模型与配置管理（6 个）
 | 工具名 | 用途 | 关键参数 |
@@ -138,7 +138,7 @@
 | `dsh_cleanup_checkpoints` | 查看检查点磁盘占用或执行垃圾回收（自动保护活跃任务） | `action`（`status`/`gc`）, `maxCount`, `maxTotalMb`, `forceAll` |
 | `dsh_cleanup_worktree` | 列出或清理 `isolateWorktree` 创建的隔离 Git Worktree 及分支 | `action`（`list`/`remove`）, `id`, `worktreeRoot`, `deleteBranch` |
 
-### 5. v2.5.0 新增协作、模板、队列与报告工具（6 个）
+### 5. 新增协作、模板、队列与报告工具（6 个）
 | 工具名 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
 | `dsh_get_logs` | 读取会话增量工具/执行日志 | **必填** `sessionId`；可选 `afterSeq`、`limit` |
@@ -147,6 +147,15 @@
 | `dsh_queue_control` | 查看、暂停/恢复全局任务队列或调整任务优先级 | `action`（`status`/`pause`/`resume`/`priority`）, `sessionId`, `priority` |
 | `dsh_recovery` | 查看、忽略或续跑上次异常中断的崩溃恢复候选任务 | `action`（`list`/`dismiss`/`resume`）, `sessionId` |
 | `dsh_export_report` | 导出统计与验收报告 | `format`（`json`/`markdown`） |
+
+### 6. 冷归档、远程 Webhook 与经验沉淀工具（3 个）
+| 工具名 | 用途 | 关键参数 |
+| :--- | :--- | :--- |
+| `dsh_search_archive` | 检索超出热列表 50 条后自动归档到 `tasks-archive.jsonl` 的历史任务 | `query`, `status`, `project`, `limit` |
+| `dsh_test_webhook` | 测试通用/飞书/钉钉/企业微信/Telegram 远程 Webhook 推送 | `webhookType`, `webhookUrl`, `webhookSecret`, `webhookTelegramChatId` |
+| `dsh_promote_task` | 一键将任务沉淀为模板、全局 Profile 或 `.dsh-commander.json` | **必填** `sessionId`；可选 `target`（`template`/`profile`/`repo-file`）, `id`, `name` |
+
+> `dsh_dispatch_batch` 现已支持 `id` + `dependsOn` DAG 依赖编排（自动拓扑校验、防环、依赖传递与失败跳过）；`dsh_dispatch_task` 支持 `fastVerifyCommand`/`fullVerifyCommand` 分层验收与 `blockedPathGlobs`/`maxChangedFiles`/`safetyMode` 变更安全护栏。
 
 ---
 
@@ -157,6 +166,7 @@
 - `GET /v1/checkpoints`、`POST /v1/checkpoints/gc`
 - `GET /v1/profiles`、`POST /v1/profiles`
 - `GET /v1/worktrees`、`POST /v1/worktree/cleanup`
+- `GET /v1/archive`、`POST /v1/webhook/test`、`POST /v1/task/promote`
 - `POST /v1/dispatch`、`POST /v1/dispatch-batch`、`POST /v1/followup`、`POST /v1/config`、`POST /v1/sessions/delete-completed`
 - `GET /v1/session/:id/stream`（SSE 实时事件流，事件类型含 `dispatch`/`tool`/`assistant`/`verify-start`/`verify-end`/`input-required`/`fallback`/`stall`/`status`）
 - `GET /v1/session/:id/{status,messages,changes,diff,logs}`

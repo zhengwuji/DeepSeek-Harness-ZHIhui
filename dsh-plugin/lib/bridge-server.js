@@ -618,6 +618,37 @@ export class CommanderBridgeServer {
         return sendJson(res, 200, { ok: true, ...result });
       }
 
+      if (method === 'GET' && pathname === '/v1/archive') {
+        const query = url.searchParams.get('query') || '';
+        const status = url.searchParams.get('status') || '';
+        const project = url.searchParams.get('project') || '';
+        const limit = clampQueryInt(url.searchParams.get('limit'), 50, 1, 200);
+        return sendJson(res, 200, {
+          ok: true,
+          stats: this.adapter.getArchiveStats(),
+          ...this.adapter.searchArchivedTasks({ query, status, project, limit }),
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/webhook/test') {
+        const body = await readJsonBody(req);
+        const result = await this.adapter.testWebhook(body || {});
+        return sendJson(res, 200, { ok: Boolean(result.sent), ...result }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/task/promote') {
+        const body = await readJsonBody(req);
+        if (!body?.sessionId) {
+          return sendJson(res, 400, { ok: false, error: 'sessionId is required' });
+        }
+        const result = this.adapter.promoteTask(body.sessionId, {
+          target: body.target || 'template',
+          id: body.id || '',
+          name: body.name || '',
+        });
+        return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+      }
+
       if (method === 'POST' && pathname === '/v1/dispatch') {
         const body = await readJsonBody(req);
         const dispatchPayload = {

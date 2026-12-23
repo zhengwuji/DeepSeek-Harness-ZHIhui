@@ -2,9 +2,11 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizeSafetyGlobs } from './safety-guard.js';
+import { DEFAULT_WEBHOOK_EVENTS, WEBHOOK_TYPES } from './webhook-notifier.js';
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '2.5.0';
+export const PLUGIN_VERSION = '2.0.0';
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
 export const MAX_FALLBACK_MODELS = 3;
@@ -220,8 +222,13 @@ export function sanitizeWorkspaceProfile(raw, idx = 0) {
     workspaceId,
     matchCwd,
     verifyCommand: typeof raw.verifyCommand === 'string' ? raw.verifyCommand.trim().slice(0, 500) : '',
+    fastVerifyCommand: typeof raw.fastVerifyCommand === 'string' ? raw.fastVerifyCommand.trim().slice(0, 500) : '',
+    fullVerifyCommand: typeof raw.fullVerifyCommand === 'string' ? raw.fullVerifyCommand.trim().slice(0, 500) : '',
     verifyTimeoutSec: parseOptionalInt(raw.verifyTimeoutSec, 10, 600, 0),
     maxVerifyRetries: parseOptionalInt(raw.maxVerifyRetries, 0, 5, -1),
+    blockedPathGlobs: normalizeSafetyGlobs(raw.blockedPathGlobs),
+    maxChangedFiles: parseOptionalInt(raw.maxChangedFiles, 0, 5000, -1),
+    safetyMode: raw.safetyMode === 'block' || raw.safetyMode === 'warn' ? raw.safetyMode : '',
     permissionPreset: typeof raw.permissionPreset === 'string' ? raw.permissionPreset.trim().slice(0, 64) : '',
     provider: typeof raw.provider === 'string' ? raw.provider.trim() : '',
     model: typeof raw.model === 'string' ? raw.model.trim() : '',
@@ -291,8 +298,14 @@ export function defaultConfig() {
     maxAutoContinues: 5,
     autoVerifyEnabled: true,
     defaultVerifyCommand: '',
+    fastVerifyCommand: '',
+    fullVerifyCommand: '',
     maxVerifyRetries: 2,
     verifyTimeoutSec: 120,
+    safetyGuardEnabled: false,
+    safetyMode: 'warn', // 'warn' | 'block'
+    blockedPathGlobs: [],
+    maxChangedFiles: 0,
     budgetGuardEnabled: false,
     maxTaskTokens: 500000,
     maxTaskTurns: 12,
@@ -306,6 +319,12 @@ export function defaultConfig() {
     autoResumeOnRestart: false,
     desktopNotificationsEnabled: true,
     notifySound: false,
+    webhookEnabled: false,
+    webhookType: 'generic', // 'generic' | 'feishu' | 'dingtalk' | 'wecom' | 'telegram'
+    webhookUrl: '',
+    webhookSecret: '',
+    webhookTelegramChatId: '',
+    webhookEvents: [...DEFAULT_WEBHOOK_EVENTS],
     stallThresholdSec: 180,
     port: DEFAULT_PORT,
     commanderWorkflowPrompt: DEFAULT_COMMANDER_WORKFLOW_PROMPT,
@@ -377,6 +396,8 @@ export class CommanderStore {
     this.configPath = path.join(stateDir, 'config.json');
     this.bridgePath = path.join(stateDir, 'bridge.json');
     this.tasksPath = path.join(stateDir, 'tasks.json');
+    this.tasksArchivePath = path.join(stateDir, 'tasks-archive.jsonl');
+    this.modelHealthPath = path.join(stateDir, 'model-health.json');
     this.metricsPath = path.join(stateDir, 'metrics.json');
     this.templatesPath = path.join(stateDir, 'templates.json');
     this.worktreesPath = path.join(stateDir, 'worktrees.json');
@@ -461,8 +482,14 @@ export class CommanderStore {
       maxAutoContinues: clampInt(saved.maxAutoContinues, 0, 20, 5),
       autoVerifyEnabled: typeof saved.autoVerifyEnabled === 'boolean' ? saved.autoVerifyEnabled : true,
       defaultVerifyCommand: typeof saved.defaultVerifyCommand === 'string' ? saved.defaultVerifyCommand : '',
+      fastVerifyCommand: typeof saved.fastVerifyCommand === 'string' ? saved.fastVerifyCommand : '',
+      fullVerifyCommand: typeof saved.fullVerifyCommand === 'string' ? saved.fullVerifyCommand : '',
       maxVerifyRetries: clampInt(saved.maxVerifyRetries, 0, 5, 2),
       verifyTimeoutSec: clampInt(saved.verifyTimeoutSec, 10, 600, 120),
+      safetyGuardEnabled: typeof saved.safetyGuardEnabled === 'boolean' ? saved.safetyGuardEnabled : false,
+      safetyMode: saved.safetyMode === 'block' ? 'block' : 'warn',
+      blockedPathGlobs: normalizeSafetyGlobs(saved.blockedPathGlobs),
+      maxChangedFiles: clampInt(saved.maxChangedFiles, 0, 5000, 0),
       budgetGuardEnabled: typeof saved.budgetGuardEnabled === 'boolean' ? saved.budgetGuardEnabled : false,
       maxTaskTokens: clampInt(saved.maxTaskTokens, 0, 50000000, 500000),
       maxTaskTurns: clampInt(saved.maxTaskTurns, 0, 100, 12),
@@ -476,6 +503,14 @@ export class CommanderStore {
       autoResumeOnRestart: typeof saved.autoResumeOnRestart === 'boolean' ? saved.autoResumeOnRestart : false,
       desktopNotificationsEnabled: typeof saved.desktopNotificationsEnabled === 'boolean' ? saved.desktopNotificationsEnabled : true,
       notifySound: typeof saved.notifySound === 'boolean' ? saved.notifySound : false,
+      webhookEnabled: typeof saved.webhookEnabled === 'boolean' ? saved.webhookEnabled : false,
+      webhookType: WEBHOOK_TYPES.includes(saved.webhookType) ? saved.webhookType : 'generic',
+      webhookUrl: typeof saved.webhookUrl === 'string' ? saved.webhookUrl.trim().slice(0, 1024) : '',
+      webhookSecret: typeof saved.webhookSecret === 'string' ? saved.webhookSecret.slice(0, 256) : '',
+      webhookTelegramChatId: typeof saved.webhookTelegramChatId === 'string' ? saved.webhookTelegramChatId.trim().slice(0, 128) : '',
+      webhookEvents: Array.isArray(saved.webhookEvents)
+        ? saved.webhookEvents.filter((e) => typeof e === 'string' && DEFAULT_WEBHOOK_EVENTS.includes(e))
+        : [...DEFAULT_WEBHOOK_EVENTS],
       stallThresholdSec: clampInt(saved.stallThresholdSec, 30, 3600, 180),
       port: Number.isInteger(saved.port) && saved.port >= 0 && saved.port <= 65535 ? saved.port : DEFAULT_PORT,
       commanderWorkflowPrompt: resolvedWorkflowPrompt,
@@ -531,8 +566,18 @@ export class CommanderStore {
     next.maxAutoContinues = clampInt(next.maxAutoContinues, 0, 20, this.config.maxAutoContinues);
     next.autoVerifyEnabled = typeof next.autoVerifyEnabled === 'boolean' ? next.autoVerifyEnabled : this.config.autoVerifyEnabled;
     next.defaultVerifyCommand = typeof next.defaultVerifyCommand === 'string' ? next.defaultVerifyCommand.trim() : '';
+    next.fastVerifyCommand = typeof next.fastVerifyCommand === 'string' ? next.fastVerifyCommand.trim() : '';
+    next.fullVerifyCommand = typeof next.fullVerifyCommand === 'string' ? next.fullVerifyCommand.trim() : '';
     next.maxVerifyRetries = clampInt(next.maxVerifyRetries, 0, 5, this.config.maxVerifyRetries);
     next.verifyTimeoutSec = clampInt(next.verifyTimeoutSec, 10, 600, this.config.verifyTimeoutSec);
+    next.safetyGuardEnabled = typeof next.safetyGuardEnabled === 'boolean' ? next.safetyGuardEnabled : this.config.safetyGuardEnabled;
+    next.safetyMode = next.safetyMode === 'block' ? 'block' : 'warn';
+    if (patch?.blockedPathGlobs !== undefined) {
+      next.blockedPathGlobs = normalizeSafetyGlobs(patch.blockedPathGlobs);
+    } else {
+      next.blockedPathGlobs = normalizeSafetyGlobs(this.config.blockedPathGlobs);
+    }
+    next.maxChangedFiles = clampInt(next.maxChangedFiles, 0, 5000, this.config.maxChangedFiles);
     next.budgetGuardEnabled = typeof next.budgetGuardEnabled === 'boolean' ? next.budgetGuardEnabled : this.config.budgetGuardEnabled;
     next.maxTaskTokens = clampInt(next.maxTaskTokens, 0, 50000000, this.config.maxTaskTokens);
     next.maxTaskTurns = clampInt(next.maxTaskTurns, 0, 100, this.config.maxTaskTurns);
@@ -546,6 +591,16 @@ export class CommanderStore {
       ? next.desktopNotificationsEnabled
       : this.config.desktopNotificationsEnabled;
     next.notifySound = typeof next.notifySound === 'boolean' ? next.notifySound : this.config.notifySound;
+    next.webhookEnabled = typeof next.webhookEnabled === 'boolean' ? next.webhookEnabled : this.config.webhookEnabled;
+    next.webhookType = WEBHOOK_TYPES.includes(next.webhookType) ? next.webhookType : (this.config.webhookType || 'generic');
+    next.webhookUrl = typeof next.webhookUrl === 'string' ? next.webhookUrl.trim().slice(0, 1024) : '';
+    next.webhookSecret = typeof next.webhookSecret === 'string' ? next.webhookSecret.slice(0, 256) : '';
+    next.webhookTelegramChatId = typeof next.webhookTelegramChatId === 'string' ? next.webhookTelegramChatId.trim().slice(0, 128) : '';
+    if (Array.isArray(patch?.webhookEvents)) {
+      next.webhookEvents = patch.webhookEvents.filter((e) => typeof e === 'string' && DEFAULT_WEBHOOK_EVENTS.includes(e));
+    } else if (!Array.isArray(next.webhookEvents)) {
+      next.webhookEvents = [...DEFAULT_WEBHOOK_EVENTS];
+    }
     next.stallThresholdSec = clampInt(next.stallThresholdSec, 30, 3600, this.config.stallThresholdSec);
     if (!Number.isInteger(next.port) || next.port < 0 || next.port > 65535) next.port = this.config.port;
     if (typeof next.commanderWorkflowPrompt !== 'string' || !next.commanderWorkflowPrompt.trim()) {
@@ -698,6 +753,7 @@ export class CommanderStore {
     if (this.tasks.length > MAX_TASKS) {
       evicted = this.tasks.slice(MAX_TASKS);
       this.tasks.length = MAX_TASKS;
+      this.appendArchivedTasks(evicted);
     }
     this.persistTasks();
     if (evicted.length > 0 && typeof this.onTasksEvicted === 'function') {
@@ -1243,6 +1299,96 @@ export class CommanderStore {
     delete doc.active[key];
     atomicWriteJson(this.activeTasksPath, doc);
     return true;
+  }
+
+  appendArchivedTasks(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return 0;
+    try {
+      fs.mkdirSync(this.stateDir, { recursive: true });
+      const archivedAt = new Date().toISOString();
+      const lines = entries.map((t) => JSON.stringify({
+        archivedAt,
+        sessionId: t.sessionId || '',
+        title: t.title || '',
+        cwd: t.cwd || '',
+        workspaceId: t.workspaceId || '',
+        status: t.status || '',
+        model: t.model || null,
+        turns: t.turns || 0,
+        inputTokens: t.inputTokens || 0,
+        outputTokens: t.outputTokens || 0,
+        createdAt: t.createdAt || '',
+        updatedAt: t.updatedAt || '',
+        verifyCommand: t.verifyCommand || '',
+        fastVerifyCommand: t.fastVerifyCommand || '',
+        fullVerifyCommand: t.fullVerifyCommand || '',
+        verifyOk: t.verifyResult ? Boolean(t.verifyResult.ok) : null,
+        safetyOk: t.safetyResult ? Boolean(t.safetyResult.ok) : null,
+        autoContinueCount: t.autoContinueCount || 0,
+        promptPreview: String(t.prompt || t.promptPreview || '').slice(0, 400),
+        timeline: Array.isArray(t.timeline) ? t.timeline.slice(-20) : [],
+      })).join('\n') + '\n';
+      fs.appendFileSync(this.tasksArchivePath, lines, 'utf8');
+      return entries.length;
+    } catch {
+      return 0;
+    }
+  }
+
+  getArchiveStats() {
+    if (!fs.existsSync(this.tasksArchivePath)) {
+      return { count: 0, sizeBytes: 0, sizeKb: 0 };
+    }
+    try {
+      const stat = fs.statSync(this.tasksArchivePath);
+      const raw = fs.readFileSync(this.tasksArchivePath, 'utf8');
+      const count = raw ? raw.split(/\r?\n/).filter((l) => l.trim()).length : 0;
+      return { count, sizeBytes: stat.size, sizeKb: Math.round((stat.size / 1024) * 10) / 10 };
+    } catch {
+      return { count: 0, sizeBytes: 0, sizeKb: 0 };
+    }
+  }
+
+  searchArchivedTasks({ query = '', status = '', project = '', limit = 50 } = {}) {
+    if (!fs.existsSync(this.tasksArchivePath)) return { total: 0, items: [] };
+    const q = String(query || '').trim().toLowerCase();
+    const st = String(status || '').trim().toLowerCase();
+    const proj = String(project || '').trim().toLowerCase();
+    const cap = Math.max(1, Math.min(200, Number(limit) || 50));
+    let lines = [];
+    try {
+      lines = fs.readFileSync(this.tasksArchivePath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    } catch {
+      return { total: 0, items: [] };
+    }
+    const items = [];
+    let total = 0;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      let row;
+      try { row = JSON.parse(lines[i]); } catch { continue; }
+      if (st && String(row.status || '').toLowerCase() !== st) continue;
+      if (proj && !String(row.cwd || '').toLowerCase().includes(proj) && !String(row.workspaceId || '').toLowerCase().includes(proj)) continue;
+      if (q) {
+        const hay = `${row.sessionId || ''} ${row.title || ''} ${row.cwd || ''} ${row.promptPreview || ''}`.toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+      total += 1;
+      if (items.length < cap) items.push(row);
+    }
+    return { total, items };
+  }
+
+  loadModelHealthSnapshot() {
+    return readJsonSafe(this.modelHealthPath, { items: [] });
+  }
+
+  saveModelHealthSnapshot(snapshot) {
+    try {
+      atomicWriteJson(this.modelHealthPath, snapshot || { updatedAt: new Date().toISOString(), items: [] });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   getCrashRecoveryCandidates() {

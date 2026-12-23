@@ -58,8 +58,74 @@ function computeEntryState(entry, now) {
  * semantics, failure-streak decay (>10 min idle), exponential backoff, and Retry-After hints.
  */
 export class ModelCircuitBreaker {
-  constructor() {
+  constructor({ onChange = null } = {}) {
     this.entries = new Map();
+    this.onChange = typeof onChange === 'function' ? onChange : null;
+  }
+
+  setChangeListener(fn) {
+    this.onChange = typeof fn === 'function' ? fn : null;
+  }
+
+  _notifyChange() {
+    if (this.onChange) {
+      try { this.onChange(this.serialize()); } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * Export non-expired circuit-breaker state for disk persistence.
+   * Never persists transient `probeInFlight` locks across restarts.
+   */
+  serialize() {
+    const now = Date.now();
+    const items = [];
+    for (const entry of this.entries.values()) {
+      const lastFailedMs = entry.lastFailedAt ? Date.parse(entry.lastFailedAt) : 0;
+      const cooling = (entry.cooldownUntil || 0) > now;
+      const recentFail = lastFailedMs > 0 && (now - lastFailedMs) <= FAILURE_DECAY_MS;
+      if (!cooling && !recentFail && !entry.failures && !entry.totalFailures) continue;
+      items.push({
+        modelKey: entry.modelKey,
+        failures: entry.failures || 0,
+        totalFailures: entry.totalFailures || 0,
+        lastError: entry.lastError || '',
+        lastFailedAt: entry.lastFailedAt || '',
+        lastSuccessAt: entry.lastSuccessAt || '',
+        cooldownUntil: entry.cooldownUntil || 0,
+      });
+    }
+    return { updatedAt: new Date(now).toISOString(), items };
+  }
+
+  /**
+   * Restore previously persisted circuit-breaker entries, pruning stale cooldowns.
+   */
+  load(snapshot) {
+    const items = Array.isArray(snapshot?.items) ? snapshot.items : (Array.isArray(snapshot) ? snapshot : []);
+    const now = Date.now();
+    let loaded = 0;
+    for (const raw of items) {
+      const key = toModelKey(raw?.modelKey);
+      if (!key) continue;
+      const until = Number(raw?.cooldownUntil) || 0;
+      const lastFailedMs = raw?.lastFailedAt ? Date.parse(raw.lastFailedAt) : 0;
+      const stillOpen = until > now;
+      const recentFail = lastFailedMs > 0 && (now - lastFailedMs) <= FAILURE_DECAY_MS;
+      if (!stillOpen && !recentFail) continue;
+      this.entries.set(key, {
+        modelKey: key,
+        failures: Math.max(0, Math.floor(Number(raw?.failures) || 0)),
+        totalFailures: Math.max(0, Math.floor(Number(raw?.totalFailures) || 0)),
+        lastError: String(raw?.lastError || '').slice(0, 300),
+        lastFailedAt: String(raw?.lastFailedAt || ''),
+        lastSuccessAt: String(raw?.lastSuccessAt || ''),
+        cooldownUntil: stillOpen ? until : 0,
+        probeInFlight: false,
+      });
+      loaded += 1;
+    }
+    return loaded;
   }
 
   recordFailure(modelOrKey, errorMessage = '', cooldownSec = 240) {
@@ -107,6 +173,7 @@ export class ModelCircuitBreaker {
       probeInFlight: false,
     };
     this.entries.set(key, entry);
+    this._notifyChange();
     return this.formatEntry(entry, now);
   }
 
@@ -125,6 +192,7 @@ export class ModelCircuitBreaker {
       cooldownUntil: 0,
       probeInFlight: false,
     });
+    this._notifyChange();
   }
 
   /**
@@ -227,10 +295,12 @@ export class ModelCircuitBreaker {
     const key = toModelKey(modelOrKey);
     if (key) {
       const existed = this.entries.delete(key);
+      if (existed) this._notifyChange();
       return { resetAll: false, modelKey: key, cleared: existed ? 1 : 0 };
     }
     const count = this.entries.size;
     this.entries.clear();
+    if (count > 0) this._notifyChange();
     return { resetAll: true, modelKey: '', cleared: count };
   }
 
