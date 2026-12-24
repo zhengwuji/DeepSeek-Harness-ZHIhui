@@ -437,4 +437,159 @@ describe('panel SSE live refresh regression', () => {
     assert.equal(formatTokens(100958624), '1.01亿');
     assert.equal(formatTokens(137787903), '1.38亿');
   });
+
+  it('resolves worktree runtime status and feedback without marking deleted dirs as clean', () => {
+    const clientSrc = fs.readFileSync(
+      path.resolve('dsh-plugin/lib/client.js'),
+      'utf8',
+    );
+    const need = [
+      clientSrc.match(/function formatTokens\(n\)\s*\{[\s\S]*?\n    \}/),
+      clientSrc.match(/function formatDuration\(sec\)\s*\{[\s\S]*?\n    \}/),
+      clientSrc.match(/function normalizePathKey\(p\)\s*\{[\s\S]*?\n    \}/),
+      clientSrc.match(/function resolveWorktreeStatus\(wt, tasks\)\s*\{[\s\S]*?\n    \}/),
+      clientSrc.match(/function formatWorktreeSummary\(worktrees, tasks\)\s*\{[\s\S]*?\n    \}/),
+    ];
+    assert.ok(need.every(Boolean), 'worktree helper functions should exist in client.js');
+    // eslint-disable-next-line no-new-func
+    const { resolveWorktreeStatus, formatWorktreeSummary } = new Function(
+      `${need.map((m) => m[0]).join('\n')}; return { resolveWorktreeStatus, formatWorktreeSummary };`,
+    )();
+
+    const wtRunning = { id: 'wt-run', worktreeRoot: 'C:\\wt\\run', existsOnDisk: true, dirtyCount: 0, commitsAhead: 0 };
+    const wtStalled = { id: 'wt-stl', worktreeRoot: 'C:\\wt\\stl', existsOnDisk: true, dirtyCount: 2, commitsAhead: 1 };
+    const wtMissing = { id: 'wt-gone', worktreeRoot: 'C:\\wt\\gone', existsOnDisk: false, branchExists: false, dirtyCount: null };
+    const wtDone = { id: 'wt-done', worktreeRoot: 'C:\\wt\\done', existsOnDisk: true, dirtyCount: 1, commitsAhead: 2 };
+    const wtOrphan = { id: 'wt-orp', worktreeRoot: 'C:\\wt\\orp', existsOnDisk: true, dirtyCount: 0, commitsAhead: 0 };
+    const tasks = [
+      { sessionId: 's1', title: '任务A', cwd: 'c:/wt/run/', status: 'running', isStalled: false },
+      { sessionId: 's2', title: '任务B', cwd: 'C:\\wt\\stl', status: 'running', isStalled: true, lastActivityAgoSec: 300 },
+      { sessionId: 's3', title: '任务C', cwd: 'C:\\wt\\done', status: 'idle' },
+    ];
+
+    const rRun = resolveWorktreeStatus(wtRunning, tasks);
+    assert.equal(rRun.status, 'running');
+    assert.equal(rRun.isActive, true);
+    assert.match(rRun.badge.label, /正常运行中/);
+
+    const rStl = resolveWorktreeStatus(wtStalled, tasks);
+    assert.equal(rStl.status, 'stalled');
+    assert.equal(rStl.isActive, true);
+    assert.match(rStl.badge.label, /疑似卡死/);
+
+    const rGone = resolveWorktreeStatus(wtMissing, tasks);
+    assert.equal(rGone.status, 'missing');
+    assert.equal(rGone.existsOnDisk, false);
+    assert.equal(rGone.dirtyCount, null);
+    assert.match(rGone.badge.label, /目录已删除/);
+
+    const rDone = resolveWorktreeStatus(wtDone, tasks);
+    assert.equal(rDone.status, 'completed');
+    assert.match(rDone.feedbackText, /领先 2 个提交/);
+
+    const rOrp = resolveWorktreeStatus(wtOrphan, tasks);
+    assert.equal(rOrp.status, 'orphan');
+
+    const summary = formatWorktreeSummary([wtRunning, wtStalled, wtMissing, wtDone, wtOrphan], tasks);
+    assert.match(summary, /运行中 1/);
+    assert.match(summary, /疑似卡死 1/);
+    assert.match(summary, /残留记录 1/);
+    assert.match(summary, /已结束\/中止 1/);
+    assert.match(summary, /未关联 1/);
+  });
+
+  it('auto-prunes ghost worktree metadata when dir and branch are gone, while preserving live branches and grace-period entries', async () => {
+    const os = await import('node:os');
+    const { execFileSync } = await import('node:child_process');
+    const tmpDir = fs.mkdtempSync(path.join(os.default.tmpdir(), 'dsh-wt-status-'));
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repoDir, 'a.txt'), 'init\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['branch', 'dsh-wt/branch-only'], { cwd: repoDir, stdio: 'ignore' });
+
+      const { CommanderStore } = await import('../dsh-plugin/lib/store.js');
+      const { DshAdapter } = await import('../dsh-plugin/lib/dsh-adapter.js');
+      const store = new CommanderStore(tmpDir);
+      const metaDir = path.join(tmpDir, 'worktrees', '.meta');
+      fs.mkdirSync(metaDir, { recursive: true });
+
+      const oldIso = new Date(Date.now() - 60_000).toISOString();
+      const freshIso = new Date().toISOString();
+
+      // 1. Ghost entry: deleted dir + no git branch + past grace -> must be auto-pruned from list, worktrees.json & .meta
+      store.saveWorktreeMeta({
+        id: 'ghost-1',
+        gitRoot: repoDir,
+        worktreeRoot: path.join(tmpDir, 'worktrees', 'ghost-1'),
+        branchName: 'dsh-wt/ghost-1',
+        createdAt: oldIso,
+      });
+      fs.writeFileSync(path.join(metaDir, 'ghost-1.json'), JSON.stringify({
+        id: 'ghost-1',
+        gitRoot: repoDir,
+        worktreeRoot: path.join(tmpDir, 'worktrees', 'ghost-1'),
+        branchName: 'dsh-wt/ghost-1',
+        createdAt: oldIso,
+      }));
+      // Manually rewrite updatedAt to oldIso so grace period has elapsed
+      const doc = JSON.parse(fs.readFileSync(store.worktreesPath, 'utf8'));
+      doc.items['ghost-1'].updatedAt = oldIso;
+      fs.writeFileSync(store.worktreesPath, JSON.stringify(doc, null, 2));
+
+      // 2. Orphan sidecar ONLY (not even in worktrees.json) -> must be auto-pruned from .meta
+      fs.writeFileSync(path.join(metaDir, 'sidecar-only.json'), JSON.stringify({
+        id: 'sidecar-only',
+        gitRoot: repoDir,
+        worktreeRoot: path.join(tmpDir, 'worktrees', 'sidecar-only'),
+        branchName: 'dsh-wt/sidecar-only',
+        createdAt: oldIso,
+      }));
+
+      // 3. Branch-only entry: deleted dir BUT git branch still exists -> kept as missing with branchExists=true
+      store.saveWorktreeMeta({
+        id: 'branch-only',
+        gitRoot: repoDir,
+        worktreeRoot: path.join(tmpDir, 'worktrees', 'branch-only'),
+        branchName: 'dsh-wt/branch-only',
+        createdAt: oldIso,
+      });
+      const doc2 = JSON.parse(fs.readFileSync(store.worktreesPath, 'utf8'));
+      doc2.items['branch-only'].updatedAt = oldIso;
+      fs.writeFileSync(store.worktreesPath, JSON.stringify(doc2, null, 2));
+
+      // 4. Fresh entry within grace period -> kept (not prematurely pruned)
+      store.saveWorktreeMeta({
+        id: 'fresh-1',
+        gitRoot: repoDir,
+        worktreeRoot: path.join(tmpDir, 'worktrees', 'fresh-1'),
+        branchName: 'dsh-wt/fresh-1',
+        createdAt: freshIso,
+      });
+
+      const adapter = new DshAdapter({}, store, { warn() {}, info() {}, error() {} });
+      const list = adapter.listWorktrees([]);
+      const ids = list.map((w) => w.id).sort();
+      assert.deepEqual(ids, ['branch-only', 'fresh-1']);
+
+      assert.equal(fs.existsSync(path.join(metaDir, 'ghost-1.json')), false);
+      assert.equal(fs.existsSync(path.join(metaDir, 'sidecar-only.json')), false);
+      assert.equal(store.getWorktreeMeta('ghost-1'), null);
+
+      const branchOnly = list.find((w) => w.id === 'branch-only');
+      assert.equal(branchOnly.existsOnDisk, false);
+      assert.equal(branchOnly.branchExists, true);
+      assert.equal(branchOnly.dirtyCount, null);
+      assert.equal(branchOnly.status, 'missing');
+
+      adapter.dispose();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

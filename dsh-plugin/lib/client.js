@@ -1,5 +1,5 @@
 /**
- * DSH Commander v3 浏览器端 UI（零构建产物）。
+ * DSH Commander v5 浏览器端 UI（零构建产物）。
  * - 左侧栏「指挥中心」（sidebar.panellist + main，4-Tab 模块化界面）
  * - 插件页行内配置卡片（plugins.row.config）
  */
@@ -379,6 +379,149 @@ window.__ModuleLoader__.load({
     function formatTime(iso) {
       if (!iso) return '';
       try { return new Date(iso).toLocaleTimeString(); } catch { return String(iso); }
+    }
+
+    function normalizePathKey(p) {
+      return String(p || '').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    }
+
+    function resolveWorktreeStatus(wt, tasks) {
+      const existsOnDisk = wt?.existsOnDisk !== false;
+      const dirtyCount = existsOnDisk ? (Number(wt?.dirtyCount) || 0) : null;
+      const commitsAhead = existsOnDisk && wt?.commitsAhead !== undefined && wt?.commitsAhead !== null
+        ? Number(wt.commitsAhead)
+        : null;
+
+      let linkedTask = wt?.linkedTask || null;
+      if (!linkedTask && Array.isArray(tasks) && tasks.length > 0) {
+        const wtKeys = [normalizePathKey(wt?.worktreeRoot), normalizePathKey(wt?.taskCwd)].filter(Boolean);
+        const matches = tasks.filter((t) => {
+          const tk = normalizePathKey(t?.cwd);
+          return tk && wtKeys.includes(tk);
+        });
+        if (matches.length > 0) {
+          matches.sort((a, b) => {
+            const rank = (s) => (s === 'running' ? 3 : (s === 'input-required' ? 2 : 1));
+            const rd = rank(b?.status) - rank(a?.status);
+            if (rd !== 0) return rd;
+            return (Date.parse(b?.updatedAt || '') || 0) - (Date.parse(a?.updatedAt || '') || 0);
+          });
+          const best = matches[0];
+          linkedTask = {
+            sessionId: best.sessionId,
+            title: best.title || best.sessionId,
+            status: best.status || 'idle',
+            stopReason: best.stopReason || '',
+            stoppedEarly: Boolean(best.stoppedEarly),
+            isStalled: Boolean(best.isStalled),
+            elapsedSec: Number(best.elapsedSec) || 0,
+            lastActivityAgoSec: best.lastActivityAgoSec !== undefined ? Number(best.lastActivityAgoSec) : null,
+            toolCallCount: Number(best.toolCallCount) || 0,
+            lastToolName: best.lastToolName || '',
+            totalTokens: (Number(best.inputTokens) || 0) + (Number(best.outputTokens) || 0),
+            lastError: best.lastError || '',
+            verifyPassed: best.verifyResult ? Boolean(best.verifyResult.passed) : null,
+            updatedAt: best.updatedAt || '',
+            createdAt: best.createdAt || '',
+          };
+        }
+      }
+
+      let status = 'orphan';
+      if (!existsOnDisk) status = 'missing';
+      else if (linkedTask?.isStalled) status = 'stalled';
+      else if (linkedTask?.status === 'running') status = 'running';
+      else if (linkedTask?.status === 'input-required') status = 'input-required';
+      else if (linkedTask?.status === 'budget-tripped') status = 'budget-tripped';
+      else if (linkedTask?.status === 'error') status = 'error';
+      else if (linkedTask?.status === 'cancelled') status = 'cancelled';
+      else if (linkedTask) status = 'completed';
+      else if (wt?.status && wt.status !== 'orphan') status = wt.status;
+
+      let badge;
+      let feedbackText;
+      if (status === 'missing') {
+        badge = { label: '目录已删除（残留记录）', cls: 'dc-badge dc-badge-muted' };
+        feedbackText = wt?.branchExists
+          ? '本地工作区目录已不存在，仅剩 git 分支与历史元数据，可点击「清除记录」。'
+          : '本地工作区目录与分支均已不存在（可能已合并清理），仅剩历史元数据，可安全点击「清除记录」。';
+      } else if (status === 'stalled') {
+        const ago = linkedTask?.lastActivityAgoSec;
+        badge = { label: `⚠ 疑似卡死${ago ? ` (${formatDuration(ago)})` : ''}`, cls: 'dc-badge dc-badge-err' };
+        feedbackText = '关联任务长时间无新活动，建议点开任务「实时日志」排查或手动介入。';
+      } else if (status === 'running') {
+        badge = { label: '● 正常运行中', cls: 'dc-badge dc-badge-run' };
+        if (dirtyCount > 0) feedbackText = `任务正在隔离目录中正常运行，已产生 ${dirtyCount} 个未提交改动；请勿手动清理。`;
+        else if (commitsAhead > 0) feedbackText = `任务正在正常运行，已有 ${commitsAhead} 个新提交；请勿手动清理。`;
+        else feedbackText = '任务正在正常运行（可能处于读代码/分析阶段，暂未修改文件）；请勿手动清理。';
+      } else if (status === 'input-required') {
+        badge = { label: '⏳ 等待审批', cls: 'dc-badge dc-badge-warn' };
+        feedbackText = '任务暂停等待审批或用户输入，请前往任务卡片处理；请勿手动清理。';
+      } else if (status === 'budget-tripped') {
+        badge = { label: '预算熔断', cls: 'dc-badge dc-badge-err' };
+        feedbackText = '关联任务触发预算熔断已停止，可检查改动后决定合并或清理。';
+      } else if (status === 'error') {
+        badge = { label: '任务异常', cls: 'dc-badge dc-badge-err' };
+        feedbackText = linkedTask?.lastError
+          ? `关联任务异常退出：${linkedTask.lastError}`
+          : '关联任务异常退出，建议检查改动后决定重试、合并或清理。';
+      } else if (status === 'cancelled') {
+        badge = { label: '已中止', cls: 'dc-badge dc-badge-warn' };
+        feedbackText = (dirtyCount > 0 || commitsAhead > 0)
+          ? '关联任务已被中止，但目录内仍有未合并改动/提交，请先预演合并或确认后再清理。'
+          : '关联任务已被中止，工作区无新改动/提交，可安全清理或重试。';
+      } else if (status === 'completed') {
+        badge = { label: '任务已结束', cls: 'dc-badge dc-badge-ok' };
+        if (dirtyCount > 0 || commitsAhead > 0) {
+          feedbackText = `任务已结束，待处理内容：${[commitsAhead > 0 ? `领先 ${commitsAhead} 个提交` : '', dirtyCount > 0 ? `${dirtyCount} 个未提交改动` : ''].filter(Boolean).join('、')}，建议先「预演合并」。`;
+        } else {
+          feedbackText = '任务已结束且工作区无新改动/提交，可确认后清理。';
+        }
+      } else {
+        badge = { label: '未关联任务', cls: 'dc-badge dc-badge-muted' };
+        feedbackText = (dirtyCount > 0 || commitsAhead > 0)
+          ? '未匹配到当前热列表任务，但目录内存在改动/提交，请核对后再合并或清理。'
+          : '未匹配到当前热列表任务（可能已归档或手动创建），无未提交改动。';
+      }
+
+      return {
+        status,
+        badge,
+        feedbackText,
+        existsOnDisk,
+        branchExists: wt?.branchExists,
+        dirtyCount,
+        commitsAhead,
+        linkedTask,
+        isActive: status === 'running' || status === 'input-required' || status === 'stalled',
+      };
+    }
+
+    function formatWorktreeSummary(worktrees, tasks) {
+      if (!Array.isArray(worktrees) || worktrees.length === 0) return '';
+      let running = 0;
+      let stalled = 0;
+      let waiting = 0;
+      let missing = 0;
+      let finished = 0;
+      let orphan = 0;
+      for (const wt of worktrees) {
+        const info = resolveWorktreeStatus(wt, tasks);
+        if (info.status === 'running') running += 1;
+        else if (info.status === 'stalled') stalled += 1;
+        else if (info.status === 'input-required') waiting += 1;
+        else if (info.status === 'missing') missing += 1;
+        else if (info.status === 'orphan') orphan += 1;
+        else finished += 1;
+      }
+      const parts = [];
+      if (running) parts.push(`运行中 ${running}`);
+      if (stalled) parts.push(`疑似卡死 ${stalled}`);
+      if (waiting) parts.push(`待审批 ${waiting}`);
+      if (finished) parts.push(`已结束/中止 ${finished}`);
+      if (missing) parts.push(`残留记录 ${missing}`);
+      if (orphan) parts.push(`未关联 ${orphan}`);
+      return parts.join(' · ');
     }
 
     function buildClientSnippet(clientType, mcpPath) {
@@ -1322,13 +1465,20 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const handleWorktreeCleanup = async (wt) => {
-        if (!window.confirm(`确认清理 Worktree「${wt.branchName || wt.id}」及其分支？`)) return;
+      const handleWorktreeCleanup = async (wt, info = null) => {
+        const isMissing = info ? !info.existsOnDisk : wt?.existsOnDisk === false;
+        const isActive = Boolean(info?.isActive);
+        const promptText = isMissing
+          ? `确认清除已删除 Worktree「${wt.branchName || wt.id}」的残留元数据记录？`
+          : (isActive
+            ? `⚠ 警告：当前仍有任务正在 Worktree「${wt.branchName || wt.id}」中运行！\n强行清理会导致该任务失败，确认继续？`
+            : `确认清理 Worktree「${wt.branchName || wt.id}」及其分支？`);
+        if (!window.confirm(promptText)) return;
         setWorktreeBusy((p) => ({ ...p, [wt.id]: true }));
         try {
           const res = await apiRequest(ROUTES.worktreeCleanup, {
             method: 'POST',
-            body: JSON.stringify({ id: wt.id, deleteBranch: true }),
+            body: JSON.stringify({ id: wt.id, deleteBranch: !isMissing }),
           });
           setState((p) => (p ? { ...p, worktrees: res.worktrees } : p));
           setWorktreeResults((p) => {
@@ -1336,9 +1486,9 @@ window.__ModuleLoader__.load({
             delete next[wt.id];
             return next;
           });
-          showToast(`已清理 Worktree ${wt.id}`);
+          showToast(isMissing ? `已清除残留记录 ${wt.id}` : `已清理 Worktree ${wt.id}`);
         } catch (err) {
-          showToast(`清理失败：${err.message}`, true);
+          showToast(`${isMissing ? '清除记录' : '清理'}失败：${err.message}`, true);
         } finally {
           setWorktreeBusy((p) => ({ ...p, [wt.id]: false }));
         }
@@ -1557,7 +1707,7 @@ window.__ModuleLoader__.load({
       }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
 
       if (loading || !state || !draft || !numInputs) {
-        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v3...');
+        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v5...');
       }
 
       const groups = state.catalog?.groups || [];
@@ -1581,49 +1731,75 @@ window.__ModuleLoader__.load({
       const allFilteredSelected = filteredTaskIds.length > 0 && selectedCount === filteredTaskIds.length;
       const totalSelectedCount = Object.keys(selectedTaskIds).filter((id) => selectedTaskIds[id]).length;
 
+      const worktreeSummary = formatWorktreeSummary(worktrees, state.tasks);
       const renderWorktreeList = () => h('div', { className: 'dc-list' },
         worktrees.map((wt) => {
           const wtRes = worktreeResults[wt.id];
           const busy = Boolean(worktreeBusy[wt.id]);
           const conflicts = Array.isArray(wtRes?.conflictFiles) ? wtRes.conflictFiles : [];
+          const info = resolveWorktreeStatus(wt, state.tasks);
+          const lt = info.linkedTask;
+          const liveElapsed = lt && lt.status === 'running'
+            ? Math.max(0, (Number(lt.elapsedSec) || 0) + Math.max(0, Math.floor((Date.now() - tasksFetchedAt) / 1000)))
+            : (lt?.elapsedSec || 0);
           return h('div', { key: wt.id, className: 'dc-item' },
             h('div', { className: 'dc-item-top' },
               h('div', { className: 'dc-row' },
                 h('span', { className: 'dc-item-title' }, wt.branchName || wt.id),
-                h('span', { className: (wt.dirtyCount || 0) > 0 ? 'dc-badge dc-badge-warn' : 'dc-badge dc-badge-ok' },
-                  (wt.dirtyCount || 0) > 0 ? `未提交 ${wt.dirtyCount}` : '工作区干净'),
+                h('span', { className: info.badge.cls }, info.badge.label),
+                info.existsOnDisk
+                  ? h('span', { className: (info.dirtyCount || 0) > 0 ? 'dc-badge dc-badge-warn' : 'dc-badge dc-badge-muted' },
+                    (info.dirtyCount || 0) > 0 ? `未提交 ${info.dirtyCount}` : '无未提交改动')
+                  : h('span', { className: 'dc-badge dc-badge-muted' },
+                    info.branchExists ? '仅剩分支' : '分支已删除'),
+                info.existsOnDisk && info.commitsAhead !== null
+                  ? h('span', { className: info.commitsAhead > 0 ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
+                    info.commitsAhead > 0 ? `领先 ${info.commitsAhead} 提交` : '暂无新提交')
+                  : null,
                 h('span', { className: wt.hasMeta ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
                   wt.hasMeta ? '有元数据' : '无元数据'),
               ),
               h('div', { className: 'dc-row' },
-                h('button', {
-                  className: 'dc-btn dc-btn-sm',
-                  disabled: busy,
-                  'aria-label': `预演合并 Worktree ${wt.branchName || wt.id}`,
-                  onClick: () => void handleWorktreeMerge(wt, { dryRun: true }),
-                }, '预演合并'),
-                h('button', {
-                  className: 'dc-btn dc-btn-sm dc-btn-primary',
-                  disabled: busy,
-                  'aria-label': `合并 Worktree ${wt.branchName || wt.id}`,
-                  onClick: () => void handleWorktreeMerge(wt, { dryRun: false, cleanup: false, deleteBranch: false }),
-                }, '合并'),
-                h('button', {
-                  className: 'dc-btn dc-btn-sm dc-btn-ok',
-                  disabled: busy,
-                  'aria-label': `合并并清理 Worktree ${wt.branchName || wt.id}`,
-                  onClick: () => void handleWorktreeMerge(wt, { dryRun: false, cleanup: true, deleteBranch: true }),
-                }, '合并并清理'),
+                info.existsOnDisk ? h(React.Fragment, null,
+                  h('button', {
+                    className: 'dc-btn dc-btn-sm',
+                    disabled: busy,
+                    'aria-label': `预演合并 Worktree ${wt.branchName || wt.id}`,
+                    onClick: () => void handleWorktreeMerge(wt, { dryRun: true }),
+                  }, '预演合并'),
+                  h('button', {
+                    className: 'dc-btn dc-btn-sm dc-btn-primary',
+                    disabled: busy,
+                    'aria-label': `合并 Worktree ${wt.branchName || wt.id}`,
+                    onClick: () => void handleWorktreeMerge(wt, { dryRun: false, cleanup: false, deleteBranch: false }),
+                  }, '合并'),
+                  h('button', {
+                    className: 'dc-btn dc-btn-sm dc-btn-ok',
+                    disabled: busy,
+                    'aria-label': `合并并清理 Worktree ${wt.branchName || wt.id}`,
+                    onClick: () => void handleWorktreeMerge(wt, { dryRun: false, cleanup: true, deleteBranch: true }),
+                  }, '合并并清理'),
+                ) : null,
                 h('button', {
                   className: 'dc-btn dc-btn-sm dc-btn-danger',
                   disabled: busy,
-                  'aria-label': `清理 Worktree ${wt.branchName || wt.id}`,
-                  onClick: () => void handleWorktreeCleanup(wt),
-                }, '清理'),
+                  'aria-label': `${info.existsOnDisk ? '清理 Worktree' : '清除残留记录'} ${wt.branchName || wt.id}`,
+                  onClick: () => void handleWorktreeCleanup(wt, info),
+                }, info.existsOnDisk ? '清理' : '清除记录'),
               ),
             ),
+            h('div', { className: 'dc-sub', style: { color: info.status === 'stalled' || info.status === 'error' || info.status === 'budget-tripped' ? '#dc2626' : (info.status === 'running' ? '#2563eb' : undefined) } },
+              `状态反馈：${info.feedbackText}`),
+            lt ? h('div', { className: 'dc-meta' },
+              h('span', null, `关联任务：${lt.title}`),
+              h('span', null, `耗时：${formatDuration(liveElapsed)}`),
+              h('span', null, `工具：${lt.toolCallCount || 0}${lt.lastToolName ? ` (${lt.lastToolName})` : ''}`),
+              h('span', null, `Token：${formatTokens(lt.totalTokens || 0)}`),
+              lt.updatedAt ? h('span', null, `最近更新：${formatTime(lt.updatedAt)}`) : null,
+            ) : null,
             h('div', { className: 'dc-meta' },
               h('span', null, `ID：${wt.id}`),
+              wt.sourceCwd ? h('span', null, `来源：${basenamePath(wt.sourceCwd)}`) : null,
               h('span', { style: { wordBreak: 'break-all' } }, `路径：${wt.worktreeRoot}`),
             ),
             wtRes ? h(React.Fragment, null,
@@ -2408,6 +2584,7 @@ window.__ModuleLoader__.load({
             worktrees.length > 0 ? h('div', { className: 'dc-card' },
               h('div', { className: 'dc-card-title' },
                 h('span', null, `隔离 Worktree 管理 (${worktrees.length})`),
+                worktreeSummary ? h('span', { className: 'dc-sub' }, worktreeSummary) : null,
               ),
               renderWorktreeList(),
             ) : null,

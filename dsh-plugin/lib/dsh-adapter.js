@@ -21,12 +21,15 @@ import { appendTimelinePhase, summarizeTimeline } from './timeline.js';
 import { buildVerifyFailureFollowup, runVerifyCommand } from './verify-gate.js';
 import { sendWebhookNotification } from './webhook-notifier.js';
 import {
+  checkBranchExists,
   createIsolatedWorktree,
   isGitWorkingTree,
   listIsolatedWorktrees,
   loadWorktreeMeta,
   mergeIsolatedWorktree,
+  pruneOrphanWorktreeMetaFiles,
   removeIsolatedWorktree,
+  removeWorktreeMetaFile,
 } from './worktree-manager.js';
 
 const PLUGIN_ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -1694,26 +1697,133 @@ export class DshAdapter {
     return info || null;
   }
 
-  listWorktrees() {
+  listWorktrees(tasksOverride = null) {
+    const normKey = (p) => (p ? path.resolve(String(p)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : '');
+    const tasks = Array.isArray(tasksOverride) ? tasksOverride : (Array.isArray(this.store.tasks) ? this.store.tasks : []);
+    const tasksByCwd = new Map();
+    const activeCwds = new Set();
+    const rankStatus = (s) => (s === 'running' ? 3 : (s === 'input-required' ? 2 : 1));
+    for (const t of tasks) {
+      const k = normKey(t?.cwd);
+      if (!k) continue;
+      const arr = tasksByCwd.get(k) || [];
+      arr.push(t);
+      tasksByCwd.set(k, arr);
+      if (t?.status === 'running' || t?.status === 'input-required') {
+        activeCwds.add(k);
+      }
+    }
+
+    // Auto-prune orphaned `.meta/*.json` sidecars whose dir & branch are both gone
+    const prunedSidecarIds = pruneOrphanWorktreeMetaFiles(this.store.stateDir, {
+      graceMs: 15000,
+      activeCwds,
+    });
+    for (const pid of prunedSidecarIds) {
+      this.worktrees.delete(pid);
+      this.store.removeWorktreeMeta?.(pid);
+    }
+
     const map = new Map();
     const metas = typeof this.store.listWorktreeMetas === 'function' ? this.store.listWorktreeMetas() : [];
     for (const m of metas) {
-      if (m?.id) map.set(m.id, { ...m, hasMeta: true });
+      if (m?.id) map.set(m.id, { ...m, hasMeta: true, existsOnDisk: false });
     }
     const diskList = listIsolatedWorktrees(this.store.stateDir);
+    const diskIds = new Set(diskList.map((d) => d.id));
     for (const d of diskList) {
       map.set(d.id, {
         ...(map.get(d.id) || {}),
         ...d,
         ...(this.worktrees.get(d.id) || {}),
+        existsOnDisk: true,
       });
     }
     for (const [id, mem] of this.worktrees.entries()) {
       if (!map.has(id)) {
-        map.set(id, { ...mem });
+        map.set(id, { ...mem, existsOnDisk: diskIds.has(id) });
       }
     }
-    return [...map.values()];
+
+    const now = Date.now();
+    const STALE_GRACE_MS = 15000;
+    const enriched = [];
+    for (const entry of map.values()) {
+      const existsOnDisk = Boolean(entry.existsOnDisk || (entry.worktreeRoot && fs.existsSync(entry.worktreeRoot)));
+      const branchExists = existsOnDisk
+        ? Boolean(entry.branchExists ?? (entry.branchName && entry.branchName !== 'HEAD'))
+        : Boolean(entry.gitRoot && entry.branchName && checkBranchExists(entry.gitRoot, entry.branchName));
+
+      const keys = [...new Set([normKey(entry.worktreeRoot), normKey(entry.taskCwd)].filter(Boolean))];
+      let matched = [];
+      for (const k of keys) {
+        const hits = tasksByCwd.get(k);
+        if (hits) matched.push(...hits);
+      }
+      if (matched.length > 1) {
+        matched.sort((a, b) => {
+          const rd = rankStatus(b?.status) - rankStatus(a?.status);
+          if (rd !== 0) return rd;
+          return (Date.parse(b?.updatedAt || '') || 0) - (Date.parse(a?.updatedAt || '') || 0);
+        });
+      }
+      const best = matched[0] || null;
+      const hasActiveTask = best?.status === 'running' || best?.status === 'input-required';
+
+      // Permanently purge ghost metadata when both directory and git branch are gone
+      if (!existsOnDisk && !branchExists && !hasActiveTask) {
+        const tsRaw = entry.updatedAt || entry.createdAt || '';
+        const tsMs = tsRaw ? Date.parse(tsRaw) : 0;
+        const pastGrace = !tsMs || (now - tsMs) >= STALE_GRACE_MS;
+        if (pastGrace) {
+          if (entry.id) {
+            this.worktrees.delete(entry.id);
+            this.store.removeWorktreeMeta?.(entry.id);
+            removeWorktreeMetaFile(this.store.stateDir, entry.id);
+          }
+          continue;
+        }
+      }
+
+      const linkedTask = best ? {
+        sessionId: best.sessionId,
+        title: best.title || best.sessionId,
+        status: best.status || 'idle',
+        stopReason: best.stopReason || '',
+        stoppedEarly: Boolean(best.stoppedEarly),
+        isStalled: Boolean(best.isStalled),
+        elapsedSec: Number(best.elapsedSec) || 0,
+        lastActivityAgoSec: best.lastActivityAgoSec !== undefined ? Number(best.lastActivityAgoSec) : null,
+        toolCallCount: Number(best.toolCallCount) || 0,
+        lastToolName: best.lastToolName || '',
+        totalTokens: (Number(best.inputTokens) || 0) + (Number(best.outputTokens) || 0),
+        lastError: best.lastError || '',
+        verifyPassed: best.verifyResult ? Boolean(best.verifyResult.passed) : null,
+        updatedAt: best.updatedAt || '',
+        createdAt: best.createdAt || '',
+      } : null;
+
+      let status = 'orphan';
+      if (!existsOnDisk) status = 'missing';
+      else if (linkedTask?.isStalled) status = 'stalled';
+      else if (linkedTask?.status === 'running') status = 'running';
+      else if (linkedTask?.status === 'input-required') status = 'input-required';
+      else if (linkedTask?.status === 'budget-tripped') status = 'budget-tripped';
+      else if (linkedTask?.status === 'error') status = 'error';
+      else if (linkedTask?.status === 'cancelled') status = 'cancelled';
+      else if (linkedTask) status = 'completed';
+
+      enriched.push({
+        ...entry,
+        existsOnDisk,
+        branchExists,
+        dirtyCount: existsOnDisk ? (Number(entry.dirtyCount) || 0) : null,
+        commitsAhead: existsOnDisk ? (entry.commitsAhead ?? null) : null,
+        status,
+        linkedTask,
+      });
+    }
+    return enriched;
   }
 
   mergeWorktree({
@@ -1996,7 +2106,7 @@ export class DshAdapter {
       dshDefaultModel: this.getDshDefaultModel(),
       modelHealth: this.getModelHealth(),
       checkpoints: this.getCheckpointsStatus(),
-      worktrees: this.listWorktrees(),
+      worktrees: this.listWorktrees(tasks),
       queue: this.getQueueStatus(),
       crashRecovery: this.getCrashRecovery(),
       updateStatus: this.getPluginUpdateStatus(),
@@ -2034,7 +2144,7 @@ export class DshAdapter {
       queue: this.getQueueStatus(),
       crashRecovery: this.getCrashRecovery(),
       updateStatus: this.getPluginUpdateStatus(),
-      worktrees: this.listWorktrees(),
+      worktrees: this.listWorktrees(tasks),
       templates: this.listTemplates(),
       concurrency: this.getConcurrencyStatus(),
     };

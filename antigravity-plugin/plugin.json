@@ -1,7 +1,7 @@
 {
   "name": "dsh-commander",
   "displayName": "DSH Commander",
-  "version": "3.0.0",
+  "version": "5.0.0",
   "description": "让 Antigravity 协同指挥本机 DSH Desktop 使用用户预选模型进行开发，支持远程审批、Unified Diff/单文件回滚、SSE 实时进度、项目级 Profile、模型健康断路器、Git Worktree 并行与全链路自动验收。",
   "author": "DSH Commander",
   "logo": "assets/logo.svg",

@@ -271,6 +271,83 @@ export function removeIsolatedWorktree(info, { deleteBranch = false, stateDir = 
   };
 }
 
+export function removeWorktreeMetaFile(stateDir, id) {
+  if (!stateDir || !id) return;
+  removeMetaFile(resolveWorktreesBaseDir(stateDir), id);
+}
+
+/**
+ * Remove stale `.meta/<id>.json` sidecar files whose worktree directory and
+ * git branch both no longer exist (respecting a creation grace window and
+ * optionally skipping directories still referenced by active tasks).
+ */
+export function pruneOrphanWorktreeMetaFiles(stateDir, { graceMs = 15000, activeCwds = null } = {}) {
+  const baseDir = resolveWorktreesBaseDir(stateDir);
+  const metaDir = path.join(baseDir, '.meta');
+  if (!fs.existsSync(metaDir)) return [];
+
+  const norm = (p) => (p ? path.resolve(String(p)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : '');
+  const now = Date.now();
+  const prunedIds = [];
+
+  let files = [];
+  try {
+    files = fs.readdirSync(metaDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  for (const ent of files) {
+    if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
+    const id = ent.name.slice(0, -5);
+    const metaFile = path.join(metaDir, ent.name);
+    const meta = readJsonSafe(metaFile);
+
+    const wtRoot = meta?.worktreeRoot || path.join(baseDir, id);
+    const taskCwd = meta?.taskCwd || wtRoot;
+    const existsOnDisk = Boolean(
+      (wtRoot && fs.existsSync(wtRoot))
+      || fs.existsSync(path.join(baseDir, id)),
+    );
+    if (existsOnDisk) continue;
+
+    if (activeCwds && activeCwds.size > 0) {
+      const k1 = norm(wtRoot);
+      const k2 = norm(taskCwd);
+      if ((k1 && activeCwds.has(k1)) || (k2 && activeCwds.has(k2))) continue;
+    }
+
+    const tsRaw = meta?.updatedAt || meta?.createdAt || '';
+    const tsMs = tsRaw ? Date.parse(tsRaw) : 0;
+    if (tsMs && (now - tsMs) < graceMs) continue;
+
+    const branchExists = Boolean(
+      meta?.gitRoot
+      && meta?.branchName
+      && checkBranchExists(meta.gitRoot, meta.branchName),
+    );
+    if (branchExists) continue;
+
+    try {
+      fs.unlinkSync(metaFile);
+      prunedIds.push(id);
+    } catch {
+      // ignore concurrent unlink errors
+    }
+  }
+  return prunedIds;
+}
+
+export function checkBranchExists(gitRoot, branchName) {
+  if (!gitRoot || !branchName || !fs.existsSync(gitRoot)) return false;
+  try {
+    const res = runGitResult(gitRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], 5000);
+    return res.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 export function listIsolatedWorktrees(stateDir) {
   const baseDir = resolveWorktreesBaseDir(stateDir);
   if (!fs.existsSync(baseDir)) return [];
@@ -293,6 +370,16 @@ export function listIsolatedWorktrees(stateDir) {
     } catch { /* ignore */ }
     const gitRoot = meta?.gitRoot || detectGitRootFromWorktree(wtRoot);
     const dirtyFiles = getWorktreeDirtyFiles(wtRoot);
+    let commitsAhead = null;
+    if (meta?.baseCommit) {
+      try {
+        const cnt = runGit(wtRoot, ['rev-list', '--count', `${meta.baseCommit}..HEAD`]);
+        const n = Number(cnt);
+        if (Number.isFinite(n) && n >= 0) commitsAhead = n;
+      } catch {
+        // ignore if baseCommit is unavailable or shallow
+      }
+    }
     list.push({
       id: ent.name,
       sourceCwd: meta?.sourceCwd || '',
@@ -303,7 +390,10 @@ export function listIsolatedWorktrees(stateDir) {
       baseCommit: meta?.baseCommit || '',
       createdAt: meta?.createdAt || '',
       hasMeta: Boolean(meta),
+      existsOnDisk: true,
+      branchExists: Boolean(branch && branch !== 'HEAD'),
       dirtyCount: dirtyFiles.length,
+      commitsAhead,
       updatedAt: mtime,
     });
   }

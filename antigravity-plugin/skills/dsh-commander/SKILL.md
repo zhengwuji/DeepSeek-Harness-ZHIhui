@@ -3,7 +3,7 @@ name: dsh-commander
 description: 指挥本机 DSH Desktop 使用用户预选模型完成产品开发/代码改造任务，并由 Antigravity 执行独立审核、远程审批、真实实测、打回返工、兜底完善与最终交付。当用户要求让 DSH 干活、指挥 DSH 开发/制作产品、检查 DSH 状态、模型健康或项目 Profile 时使用本技能。
 ---
 
-# DSH Commander 协同指挥技能 (v3)
+# DSH Commander 协同指挥技能 (v5)
 
 ## 核心 MCP 工具清单（31 个）
 - **状态与资源**：`dsh_status`、`dsh_get_stats`、`dsh_list_models`、`dsh_list_workspaces`、`dsh_model_health`、`dsh_manage_profiles`
