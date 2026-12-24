@@ -529,7 +529,12 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
       try {
         const body = await readBody(request);
         const res = adapter.cleanupWorktree(body);
-        return jsonResponse(200, { ok: true, ...res, worktrees: adapter.listWorktrees() });
+        return jsonResponse(200, {
+          ok: true,
+          ...res,
+          worktrees: adapter.listWorktrees(),
+          autoCleanedWorktrees: adapter.recentAutoCleanedWorktrees || [],
+        });
       } catch (err) {
         return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
@@ -544,7 +549,11 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
       try {
         const body = await readBody(request);
         const res = adapter.mergeWorktree(body);
-        return jsonResponse(res?.ok === false ? 409 : 200, { ...res, worktrees: adapter.listWorktrees() });
+        return jsonResponse(res?.ok === false ? 409 : 200, {
+          ...res,
+          worktrees: adapter.listWorktrees(),
+          autoCleanedWorktrees: adapter.recentAutoCleanedWorktrees || [],
+        });
       } catch (err) {
         return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
       }

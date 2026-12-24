@@ -341,6 +341,7 @@ export class DshAdapter {
 
     // Worktree tracking
     this.worktrees = new Map(); // worktreeId -> info
+    this.recentAutoCleanedWorktrees = []; // bounded feedback log of auto-deleted merged worktrees
 
     // Auto-delete checkpoints when tasks are evicted or cleared
     this.store.onTasksEvicted = (evictedTasks) => {
@@ -704,9 +705,24 @@ export class DshAdapter {
     });
   }
 
-  getConcurrencyStatus() {
+  _countRunningTasks(tasksOverride = null) {
+    const runningTaskIds = new Set();
+    const list = Array.isArray(tasksOverride) ? tasksOverride : (this.store.tasks || []);
+    for (const t of list) {
+      if (t?.status === 'running' && t.sessionId) runningTaskIds.add(t.sessionId);
+    }
+    for (const sid of this.activeWaitSessions) runningTaskIds.add(sid);
+    for (const sid of this.activeVerifySessions) runningTaskIds.add(sid);
+    return Math.max(runningTaskIds.size, this.activeExecCount);
+  }
+
+  getConcurrencyStatus(tasksOverride = null) {
+    const activeSlots = this.activeExecCount;
+    const runningTasks = this._countRunningTasks(tasksOverride);
     return {
-      activeTasks: this.activeExecCount,
+      activeTasks: Math.max(activeSlots, runningTasks),
+      activeSlots,
+      runningTasks,
       queuedTasks: this.queuedCount,
       queuePaused: Boolean(this.store.config.queuePaused),
       maxConcurrentTasks: this.store.config.maxConcurrentTasks || 3,
@@ -1785,6 +1801,63 @@ export class DshAdapter {
         }
       }
 
+      // Permanently auto-delete clean worktrees whose commits are strictly merged into target branch
+      if (
+        existsOnDisk
+        && !hasActiveTask
+        && entry.mergedIntoTarget === true
+        && (Number(entry.dirtyCount) || 0) === 0
+      ) {
+        const refMs = Math.max(
+          entry.wtHeadAtMs || 0,
+          entry.updatedAt ? (Date.parse(entry.updatedAt) || 0) : 0,
+        );
+        const pastGrace = !refMs || (now - refMs) >= STALE_GRACE_MS;
+        if (pastGrace) {
+          try {
+            const rm = removeIsolatedWorktree(entry, {
+              deleteBranch: true,
+              stateDir: this.store.stateDir,
+            });
+            if (rm?.ok) {
+              if (entry.id) {
+                this.worktrees.delete(entry.id);
+                this.store.removeWorktreeMeta?.(entry.id);
+                removeWorktreeMetaFile(this.store.stateDir, entry.id);
+              }
+              const cleanedRecord = {
+                id: entry.id,
+                branchName: entry.branchName || entry.id,
+                targetBranch: entry.targetBranch || 'HEAD',
+                commitsAhead: entry.commitsAhead ?? 0,
+                sourceCwd: entry.sourceCwd || '',
+                cleanedAt: new Date().toISOString(),
+                reason: 'merged',
+              };
+              this.recentAutoCleanedWorktrees.unshift(cleanedRecord);
+              if (this.recentAutoCleanedWorktrees.length > 10) {
+                this.recentAutoCleanedWorktrees.length = 10;
+              }
+              this.logger?.info?.(`[dsh-commander] auto-cleaned merged worktree ${cleanedRecord.branchName} -> ${cleanedRecord.targetBranch}`);
+              this.emitGlobalEvent({
+                type: 'live',
+                action: 'worktree-auto-cleaned',
+                worktreeId: cleanedRecord.id,
+                worktree: cleanedRecord,
+              });
+              this.notify(
+                'DSH 指挥中心 · 已自动清理已合并 Worktree',
+                `分支「${cleanedRecord.branchName}」已合并至 ${cleanedRecord.targetBranch} 且工作区干净，已自动删除目录、分支与元数据。`,
+                `worktree-clean:${cleanedRecord.id}`,
+              );
+              continue;
+            }
+          } catch (err) {
+            this.logger?.warn?.(`[dsh-commander] auto-clean merged worktree failed for ${entry.id}: ${String(err)}`);
+          }
+        }
+      }
+
       const linkedTask = best ? {
         sessionId: best.sessionId,
         title: best.title || best.sessionId,
@@ -1819,6 +1892,10 @@ export class DshAdapter {
         branchExists,
         dirtyCount: existsOnDisk ? (Number(entry.dirtyCount) || 0) : null,
         commitsAhead: existsOnDisk ? (entry.commitsAhead ?? null) : null,
+        targetBranch: existsOnDisk ? (entry.targetBranch || '') : '',
+        unmergedCommits: existsOnDisk ? (entry.unmergedCommits ?? null) : null,
+        mergedIntoTarget: existsOnDisk ? Boolean(entry.mergedIntoTarget) : false,
+        cherryMerged: existsOnDisk ? Boolean(entry.cherryMerged) : false,
         status,
         linkedTask,
       });
@@ -1874,10 +1951,14 @@ export class DshAdapter {
     return res;
   }
 
-  getQueueStatus() {
+  getQueueStatus(tasksOverride = null) {
+    const activeSlots = this.activeExecCount;
+    const runningTasks = this._countRunningTasks(tasksOverride);
     return {
       paused: Boolean(this.store.config.queuePaused),
-      activeTasks: this.activeExecCount,
+      activeTasks: Math.max(activeSlots, runningTasks),
+      activeSlots,
+      runningTasks,
       queuedTasks: this.queuedCount,
       maxConcurrentTasks: this.store.config.maxConcurrentTasks || 3,
       workspaceSerialLock: this.store.config.workspaceSerialLock !== false,
@@ -2021,7 +2102,7 @@ export class DshAdapter {
     return JSON.stringify({ exportedAt: new Date().toISOString(), ...this.store.getStatsSummary() }, null, 2);
   }
 
-  getPluginUpdateStatus() {
+  getPluginUpdateStatus(tasksOverride = null) {
     let diskVersion = PLUGIN_VERSION;
     let readError = '';
     try {
@@ -2035,13 +2116,7 @@ export class DshAdapter {
     } catch (err) {
       readError = err instanceof Error ? err.message : String(err);
     }
-    const runningTaskIds = new Set();
-    for (const t of this.store.tasks || []) {
-      if (t?.status === 'running' && t.sessionId) runningTaskIds.add(t.sessionId);
-    }
-    for (const sid of this.activeWaitSessions) runningTaskIds.add(sid);
-    for (const sid of this.activeVerifySessions) runningTaskIds.add(sid);
-    const runningTasks = Math.max(runningTaskIds.size, this.activeExecCount);
+    const runningTasks = this._countRunningTasks(tasksOverride);
     return {
       plugin: PLUGIN_ID,
       runningVersion: PLUGIN_VERSION,
@@ -2107,13 +2182,14 @@ export class DshAdapter {
       modelHealth: this.getModelHealth(),
       checkpoints: this.getCheckpointsStatus(),
       worktrees: this.listWorktrees(tasks),
-      queue: this.getQueueStatus(),
+      autoCleanedWorktrees: this.recentAutoCleanedWorktrees,
+      queue: this.getQueueStatus(tasks),
       crashRecovery: this.getCrashRecovery(),
-      updateStatus: this.getPluginUpdateStatus(),
+      updateStatus: this.getPluginUpdateStatus(tasks),
       templates: this.listTemplates(),
       tasks,
       stats: this.store.getStatsSummary(),
-      concurrency: this.getConcurrencyStatus(),
+      concurrency: this.getConcurrencyStatus(tasks),
       mcpServerPath: resolveMcpServerPath(),
     };
   }
@@ -2141,12 +2217,13 @@ export class DshAdapter {
       runningTasks: tasks.filter((t) => t.status === 'running').length,
       pendingApprovalTasks: tasks.filter((t) => t.status === 'input-required').length,
       stalledTasks: tasks.filter((t) => t.isStalled).length,
-      queue: this.getQueueStatus(),
+      queue: this.getQueueStatus(tasks),
       crashRecovery: this.getCrashRecovery(),
-      updateStatus: this.getPluginUpdateStatus(),
+      updateStatus: this.getPluginUpdateStatus(tasks),
       worktrees: this.listWorktrees(tasks),
+      autoCleanedWorktrees: this.recentAutoCleanedWorktrees,
       templates: this.listTemplates(),
-      concurrency: this.getConcurrencyStatus(),
+      concurrency: this.getConcurrencyStatus(tasks),
     };
   }
 

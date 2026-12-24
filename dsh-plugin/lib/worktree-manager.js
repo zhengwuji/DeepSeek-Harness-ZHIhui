@@ -348,6 +348,69 @@ export function checkBranchExists(gitRoot, branchName) {
   }
 }
 
+export function detectWorktreeMergeState(wtRoot, gitRoot, baseCommit = '') {
+  const result = {
+    targetBranch: '',
+    commitsAhead: null,
+    unmergedCommits: null,
+    mergedIntoTarget: false,
+    cherryMerged: false,
+    wtHeadCommit: '',
+    wtHeadAtMs: 0,
+  };
+  if (!wtRoot || !fs.existsSync(wtRoot)) return result;
+
+  try {
+    const info = runGit(wtRoot, ['show', '-s', '--format=%H %ct', 'HEAD']);
+    const [hash, ct] = info.split(/\s+/);
+    if (hash) result.wtHeadCommit = hash;
+    const sec = Number(ct);
+    if (Number.isFinite(sec) && sec > 0) result.wtHeadAtMs = sec * 1000;
+  } catch {
+    return result;
+  }
+
+  if (baseCommit) {
+    try {
+      const cnt = runGit(wtRoot, ['rev-list', '--count', `${baseCommit}..HEAD`]);
+      const n = Number(cnt);
+      if (Number.isFinite(n) && n >= 0) result.commitsAhead = n;
+    } catch {
+      // ignore if baseCommit is unavailable or shallow
+    }
+  }
+
+  if (!gitRoot || !fs.existsSync(gitRoot) || !result.wtHeadCommit) return result;
+  try {
+    const targetBranch = runGit(gitRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    result.targetBranch = targetBranch && targetBranch !== 'HEAD' ? targetBranch : 'HEAD';
+    const targetRef = targetBranch && targetBranch !== 'HEAD' ? targetBranch : 'HEAD';
+    const unmergedRaw = runGit(gitRoot, ['rev-list', '--count', `${targetRef}..${result.wtHeadCommit}`]);
+    const unmerged = Number(unmergedRaw);
+    if (Number.isFinite(unmerged) && unmerged >= 0) result.unmergedCommits = unmerged;
+
+    const ancRes = runGitResult(gitRoot, ['merge-base', '--is-ancestor', result.wtHeadCommit, targetRef], 5000);
+    const isAncestor = ancRes.status === 0;
+    const madeCommits = (result.commitsAhead ?? 0) > 0;
+    if (madeCommits && isAncestor && result.unmergedCommits === 0) {
+      result.mergedIntoTarget = true;
+    } else if (madeCommits && !isAncestor && (result.unmergedCommits ?? 0) > 0) {
+      try {
+        const cherryOut = runGit(gitRoot, ['cherry', targetRef, result.wtHeadCommit]);
+        const lines = cherryOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        if (lines.length > 0 && lines.every((l) => l.startsWith('-'))) {
+          result.cherryMerged = true;
+        }
+      } catch {
+        // ignore cherry check failure
+      }
+    }
+  } catch {
+    // ignore if target repo HEAD is unreadable
+  }
+  return result;
+}
+
 export function listIsolatedWorktrees(stateDir) {
   const baseDir = resolveWorktreesBaseDir(stateDir);
   if (!fs.existsSync(baseDir)) return [];
@@ -370,16 +433,7 @@ export function listIsolatedWorktrees(stateDir) {
     } catch { /* ignore */ }
     const gitRoot = meta?.gitRoot || detectGitRootFromWorktree(wtRoot);
     const dirtyFiles = getWorktreeDirtyFiles(wtRoot);
-    let commitsAhead = null;
-    if (meta?.baseCommit) {
-      try {
-        const cnt = runGit(wtRoot, ['rev-list', '--count', `${meta.baseCommit}..HEAD`]);
-        const n = Number(cnt);
-        if (Number.isFinite(n) && n >= 0) commitsAhead = n;
-      } catch {
-        // ignore if baseCommit is unavailable or shallow
-      }
-    }
+    const mergeState = detectWorktreeMergeState(wtRoot, gitRoot, meta?.baseCommit || '');
     list.push({
       id: ent.name,
       sourceCwd: meta?.sourceCwd || '',
@@ -393,7 +447,13 @@ export function listIsolatedWorktrees(stateDir) {
       existsOnDisk: true,
       branchExists: Boolean(branch && branch !== 'HEAD'),
       dirtyCount: dirtyFiles.length,
-      commitsAhead,
+      commitsAhead: mergeState.commitsAhead,
+      targetBranch: mergeState.targetBranch,
+      unmergedCommits: mergeState.unmergedCommits,
+      mergedIntoTarget: mergeState.mergedIntoTarget,
+      cherryMerged: mergeState.cherryMerged,
+      wtHeadCommit: mergeState.wtHeadCommit,
+      wtHeadAtMs: mergeState.wtHeadAtMs,
       updatedAt: mtime,
     });
   }

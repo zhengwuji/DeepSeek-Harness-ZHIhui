@@ -469,6 +469,7 @@ export class CommanderBridgeServer {
         return sendJson(res, 200, {
           ok: true,
           worktrees: this.adapter.listWorktrees(),
+          autoCleanedWorktrees: this.adapter.recentAutoCleanedWorktrees || [],
         });
       }
 

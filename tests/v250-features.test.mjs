@@ -485,7 +485,7 @@ describe('panel SSE live refresh regression', () => {
 
     const rDone = resolveWorktreeStatus(wtDone, tasks);
     assert.equal(rDone.status, 'completed');
-    assert.match(rDone.feedbackText, /领先 2 个提交/);
+    assert.match(rDone.feedbackText, /未合并 2 个提交/);
 
     const rOrp = resolveWorktreeStatus(wtOrphan, tasks);
     assert.equal(rOrp.status, 'orphan');
@@ -586,6 +586,149 @@ describe('panel SSE live refresh regression', () => {
       assert.equal(branchOnly.branchExists, true);
       assert.equal(branchOnly.dirtyCount, null);
       assert.equal(branchOnly.status, 'missing');
+
+      adapter.dispose();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports real running tasks in concurrency/queue status and UI normalizeQueueState (no fake zero)', async () => {
+    const os = await import('node:os');
+    const tmpDir = fs.mkdtempSync(path.join(os.default.tmpdir(), 'dsh-conc-'));
+    try {
+      const { CommanderStore } = await import('../dsh-plugin/lib/store.js');
+      const { DshAdapter } = await import('../dsh-plugin/lib/dsh-adapter.js');
+      const store = new CommanderStore(tmpDir);
+      const adapter = new DshAdapter({}, store, { warn() {}, info() {}, error() {} });
+
+      // Simulate 3 live running sessions after dispatch semaphore locks were released (activeExecCount = 0)
+      const liveTasks = [
+        { sessionId: 's1', status: 'running' },
+        { sessionId: 's2', status: 'running' },
+        { sessionId: 's3', status: 'running' },
+        { sessionId: 's4', status: 'idle' },
+      ];
+      assert.equal(adapter.activeExecCount, 0);
+      const conc = adapter.getConcurrencyStatus(liveTasks);
+      const queue = adapter.getQueueStatus(liveTasks);
+      assert.equal(conc.activeTasks, 3);
+      assert.equal(conc.activeSlots, 0);
+      assert.equal(conc.runningTasks, 3);
+      assert.equal(queue.activeTasks, 3);
+      assert.equal(queue.activeSlots, 0);
+      assert.equal(queue.runningTasks, 3);
+      adapter.dispose();
+
+      // Verify client normalizeQueueState also guards against stale 0 payloads
+      const clientSrc = fs.readFileSync(path.resolve('dsh-plugin/lib/client.js'), 'utf8');
+      const fnMatch = clientSrc.match(/function normalizeQueueState\([^)]*\)\s*\{[\s\S]*?\n    \}/);
+      assert.ok(fnMatch, 'normalizeQueueState should exist in client.js');
+      // eslint-disable-next-line no-new-func
+      const normalizeQueueState = new Function(`${fnMatch[0]}; return normalizeQueueState;`)();
+      const qs = normalizeQueueState({ activeTasks: 0, queuedTasks: 0, maxConcurrentTasks: 6 }, { activeTasks: 0 }, 3);
+      assert.equal(qs.active, 3);
+      assert.equal(qs.maxConcurrent, 6);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-deletes clean worktrees merged into main and records feedback, while keeping unmerged/dirty/empty worktrees', async () => {
+    const os = await import('node:os');
+    const { execFileSync } = await import('node:child_process');
+    const tmpDir = fs.mkdtempSync(path.join(os.default.tmpdir(), 'dsh-wt-automerge-'));
+    try {
+      const repoDir = path.join(tmpDir, 'repo');
+      fs.mkdirSync(repoDir, { recursive: true });
+      execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir, stdio: 'ignore' });
+      fs.writeFileSync(path.join(repoDir, 'base.txt'), 'init\n');
+      execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' });
+
+      const stateDir = path.join(tmpDir, 'state');
+      const { CommanderStore } = await import('../dsh-plugin/lib/store.js');
+      const { DshAdapter } = await import('../dsh-plugin/lib/dsh-adapter.js');
+      const { createIsolatedWorktree } = await import('../dsh-plugin/lib/worktree-manager.js');
+      const store = new CommanderStore(stateDir);
+      const adapter = new DshAdapter({}, store, { warn() {}, info() {}, error() {} });
+      const notifications = [];
+      const sseEvents = [];
+      adapter.notify = (title, body, tag) => { notifications.push({ title, body, tag }); };
+      adapter.emitGlobalEvent = (ev) => { sseEvents.push(ev); };
+
+      // Create 4 real worktrees:
+      // 1. mergedClean: committed + merged into main + clean -> MUST auto-delete
+      // 2. mergedDirty: committed + merged into main + dirty file -> MUST keep
+      // 3. unmergedWt: committed + NOT merged into main -> MUST keep
+      // 4. emptyWt: 0 commits ahead of baseCommit -> MUST keep
+      const mergedClean = createIsolatedWorktree(repoDir, { stateDir, label: 'merged-clean' });
+      const mergedDirty = createIsolatedWorktree(repoDir, { stateDir, label: 'merged-dirty' });
+      const unmergedWt = createIsolatedWorktree(repoDir, { stateDir, label: 'unmerged' });
+      const emptyWt = createIsolatedWorktree(repoDir, { stateDir, label: 'empty' });
+      for (const w of [mergedClean, mergedDirty, unmergedWt, emptyWt]) store.saveWorktreeMeta(w);
+
+      const pastDate = new Date(Date.now() - 60_000);
+      const pastGitEnv = {
+        ...process.env,
+        GIT_AUTHOR_DATE: pastDate.toISOString(),
+        GIT_COMMITTER_DATE: pastDate.toISOString(),
+      };
+
+      // Commit on mergedClean and merge into main
+      fs.writeFileSync(path.join(mergedClean.worktreeRoot, 'done1.txt'), 'done1\n');
+      execFileSync('git', ['add', '.'], { cwd: mergedClean.worktreeRoot, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'done1'], { cwd: mergedClean.worktreeRoot, env: pastGitEnv, stdio: 'ignore' });
+      execFileSync('git', ['merge', '--no-ff', '-m', 'merge done1', mergedClean.branchName], { cwd: repoDir, env: pastGitEnv, stdio: 'ignore' });
+
+      // Commit on mergedDirty, merge into main, then leave an untracked dirty file
+      fs.writeFileSync(path.join(mergedDirty.worktreeRoot, 'done2.txt'), 'done2\n');
+      execFileSync('git', ['add', '.'], { cwd: mergedDirty.worktreeRoot, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'done2'], { cwd: mergedDirty.worktreeRoot, env: pastGitEnv, stdio: 'ignore' });
+      execFileSync('git', ['merge', '--no-ff', '-m', 'merge done2', mergedDirty.branchName], { cwd: repoDir, env: pastGitEnv, stdio: 'ignore' });
+      fs.writeFileSync(path.join(mergedDirty.worktreeRoot, 'uncommitted.tmp'), 'dirty\n');
+
+      // Commit on unmergedWt without merging
+      fs.writeFileSync(path.join(unmergedWt.worktreeRoot, 'wip.txt'), 'wip\n');
+      execFileSync('git', ['add', '.'], { cwd: unmergedWt.worktreeRoot, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'wip'], { cwd: unmergedWt.worktreeRoot, env: pastGitEnv, stdio: 'ignore' });
+
+      // Backdate mtimes by 60s so grace period has elapsed
+      for (const w of [mergedClean, mergedDirty, unmergedWt, emptyWt]) {
+        fs.utimesSync(w.worktreeRoot, pastDate, pastDate);
+      }
+
+      const list = adapter.listWorktrees([]);
+      const remainingIds = list.map((w) => w.id).sort();
+      assert.equal(remainingIds.includes(mergedClean.id), false, 'merged clean worktree should be auto-deleted');
+      assert.equal(remainingIds.includes(mergedDirty.id), true, 'merged dirty worktree should be kept');
+      assert.equal(remainingIds.includes(unmergedWt.id), true, 'unmerged worktree should be kept');
+      assert.equal(remainingIds.includes(emptyWt.id), true, 'empty worktree should be kept');
+
+      assert.equal(fs.existsSync(mergedClean.worktreeRoot), false);
+      assert.equal(store.getWorktreeMeta(mergedClean.id), null);
+      assert.equal(adapter.recentAutoCleanedWorktrees.length, 1);
+      assert.equal(adapter.recentAutoCleanedWorktrees[0].id, mergedClean.id);
+      assert.equal(adapter.recentAutoCleanedWorktrees[0].targetBranch, 'main');
+      assert.equal(notifications.length, 1);
+      assert.match(notifications[0].title, /已自动清理已合并 Worktree/);
+      assert.equal(sseEvents.length, 1);
+      assert.equal(sseEvents[0].action, 'worktree-auto-cleaned');
+      assert.equal(sseEvents[0].worktreeId, mergedClean.id);
+
+      const md = list.find((w) => w.id === mergedDirty.id);
+      assert.equal(md.mergedIntoTarget, true);
+      assert.equal(md.dirtyCount, 1);
+
+      const um = list.find((w) => w.id === unmergedWt.id);
+      assert.equal(um.mergedIntoTarget, false);
+      assert.equal(um.unmergedCommits, 1);
+
+      const emp = list.find((w) => w.id === emptyWt.id);
+      assert.equal(emp.commitsAhead, 0);
+      assert.equal(emp.mergedIntoTarget, false);
 
       adapter.dispose();
     } finally {

@@ -1,5 +1,5 @@
 /**
- * DSH Commander v5 浏览器端 UI（零构建产物）。
+ * DSH Commander v8 浏览器端 UI（零构建产物）。
  * - 左侧栏「指挥中心」（sidebar.panellist + main，4-Tab 模块化界面）
  * - 插件页行内配置卡片（plugins.row.config）
  */
@@ -391,6 +391,12 @@ window.__ModuleLoader__.load({
       const commitsAhead = existsOnDisk && wt?.commitsAhead !== undefined && wt?.commitsAhead !== null
         ? Number(wt.commitsAhead)
         : null;
+      const unmergedCommits = existsOnDisk && wt?.unmergedCommits !== undefined && wt?.unmergedCommits !== null
+        ? Number(wt.unmergedCommits)
+        : null;
+      const mergedIntoTarget = Boolean(existsOnDisk && wt?.mergedIntoTarget);
+      const cherryMerged = Boolean(existsOnDisk && wt?.cherryMerged);
+      const targetBranch = wt?.targetBranch || '主分支';
 
       let linkedTask = wt?.linkedTask || null;
       if (!linkedTask && Array.isArray(tasks) && tasks.length > 0) {
@@ -472,16 +478,32 @@ window.__ModuleLoader__.load({
           : '关联任务已被中止，工作区无新改动/提交，可安全清理或重试。';
       } else if (status === 'completed') {
         badge = { label: '任务已结束', cls: 'dc-badge dc-badge-ok' };
-        if (dirtyCount > 0 || commitsAhead > 0) {
-          feedbackText = `任务已结束，待处理内容：${[commitsAhead > 0 ? `领先 ${commitsAhead} 个提交` : '', dirtyCount > 0 ? `${dirtyCount} 个未提交改动` : ''].filter(Boolean).join('、')}，建议先「预演合并」。`;
+        if (mergedIntoTarget && dirtyCount === 0) {
+          feedbackText = `已全部完成并合并至 ${targetBranch}（无未提交改动），系统将在宽限期后自动删除此 Worktree 与分支。`;
+        } else if (mergedIntoTarget && dirtyCount > 0) {
+          feedbackText = `提交已合并至 ${targetBranch}，但仍有 ${dirtyCount} 个未提交改动，暂不自动删除；请核对后清理。`;
+        } else if (cherryMerged) {
+          feedbackText = `改动内容疑似已通过 cherry-pick 合并至 ${targetBranch}，请核对后手动清理。`;
+        } else if (dirtyCount > 0 || (unmergedCommits ?? commitsAhead ?? 0) > 0) {
+          const pending = unmergedCommits !== null ? unmergedCommits : commitsAhead;
+          feedbackText = `任务已结束，尚未合并至 ${targetBranch}：${[pending > 0 ? `未合并 ${pending} 个提交` : '', dirtyCount > 0 ? `${dirtyCount} 个未提交改动` : ''].filter(Boolean).join('、')}，建议先「预演合并」。`;
         } else {
           feedbackText = '任务已结束且工作区无新改动/提交，可确认后清理。';
         }
       } else {
         badge = { label: '未关联任务', cls: 'dc-badge dc-badge-muted' };
-        feedbackText = (dirtyCount > 0 || commitsAhead > 0)
-          ? '未匹配到当前热列表任务，但目录内存在改动/提交，请核对后再合并或清理。'
-          : '未匹配到当前热列表任务（可能已归档或手动创建），无未提交改动。';
+        if (mergedIntoTarget && dirtyCount === 0) {
+          feedbackText = `已完成并合并至 ${targetBranch}（无未提交改动），系统将在宽限期后自动删除此 Worktree 与分支。`;
+        } else if (mergedIntoTarget && dirtyCount > 0) {
+          feedbackText = `提交已合并至 ${targetBranch}，但仍有 ${dirtyCount} 个未提交改动，暂不自动删除；请核对后清理。`;
+        } else if (cherryMerged) {
+          feedbackText = `改动内容疑似已通过 cherry-pick 合并至 ${targetBranch}，请核对后手动清理。`;
+        } else if (dirtyCount > 0 || (unmergedCommits ?? commitsAhead ?? 0) > 0) {
+          const pending = unmergedCommits !== null ? unmergedCommits : commitsAhead;
+          feedbackText = `未匹配到当前热列表任务，且尚未合并至 ${targetBranch}：${[pending > 0 ? `未合并 ${pending} 个提交` : '', dirtyCount > 0 ? `${dirtyCount} 个未提交改动` : ''].filter(Boolean).join('、')}，请核对后再合并或清理。`;
+        } else {
+          feedbackText = '未匹配到当前热列表任务（可能已归档或手动创建），无未提交改动。';
+        }
       }
 
       return {
@@ -492,6 +514,10 @@ window.__ModuleLoader__.load({
         branchExists: wt?.branchExists,
         dirtyCount,
         commitsAhead,
+        unmergedCommits,
+        mergedIntoTarget,
+        cherryMerged,
+        targetBranch,
         linkedTask,
         isActive: status === 'running' || status === 'input-required' || status === 'stalled',
       };
@@ -609,15 +635,16 @@ window.__ModuleLoader__.load({
       return [];
     }
 
-    function normalizeQueueState(payload, fallbackConcurrency) {
+    function normalizeQueueState(payload, fallbackConcurrency, fallbackRunningCount = 0) {
       const fb = fallbackConcurrency || {};
       const src = payload?.queue || payload || {};
-      const active = src.active ?? src.activeTasks ?? fb.activeTasks ?? 0;
+      const rawActive = src.active ?? src.activeTasks ?? fb.activeTasks ?? 0;
+      const active = Math.max(Number(rawActive) || 0, Number(fallbackRunningCount) || 0);
       const queued = src.queued ?? src.queuedTasks ?? fb.queuedTasks ?? 0;
       const maxConcurrent = src.maxConcurrent ?? src.maxConcurrentTasks ?? fb.maxConcurrentTasks ?? 3;
       return {
         paused: Boolean(src.paused),
-        active: Number(active) || 0,
+        active,
         queued: Number(queued) || 0,
         maxConcurrent: Number(maxConcurrent) || 3,
       };
@@ -1707,7 +1734,7 @@ window.__ModuleLoader__.load({
       }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
 
       if (loading || !state || !draft || !numInputs) {
-        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v5...');
+        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v8...');
       }
 
       const groups = state.catalog?.groups || [];
@@ -1719,7 +1746,8 @@ window.__ModuleLoader__.load({
       const halfOpenLiveCount = healthItemsLive.filter((x) => x._cbState === 'half-open').length;
       const checkpoints = state.checkpoints || { count: 0, totalMb: 0, maxCount: 20, maxTotalMb: 200 };
       const worktrees = state.worktrees || [];
-      const queueState = normalizeQueueState(queueInfo, state.concurrency);
+      const autoCleanedWorktrees = Array.isArray(state.autoCleanedWorktrees) ? state.autoCleanedWorktrees : [];
+      const queueState = normalizeQueueState(queueInfo, state.concurrency, runningCount);
       const activeUpdate = updateStatus || state.updateStatus || null;
       const activeRecovery = recoveryItems.length > 0 ? recoveryItems : normalizeRecoveryList(state.crashRecovery);
 
@@ -1752,10 +1780,17 @@ window.__ModuleLoader__.load({
                     (info.dirtyCount || 0) > 0 ? `未提交 ${info.dirtyCount}` : '无未提交改动')
                   : h('span', { className: 'dc-badge dc-badge-muted' },
                     info.branchExists ? '仅剩分支' : '分支已删除'),
-                info.existsOnDisk && info.commitsAhead !== null
-                  ? h('span', { className: info.commitsAhead > 0 ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
-                    info.commitsAhead > 0 ? `领先 ${info.commitsAhead} 提交` : '暂无新提交')
-                  : null,
+                info.existsOnDisk && info.mergedIntoTarget
+                  ? h('span', { className: 'dc-badge dc-badge-ok' }, `✓ 已合并至 ${info.targetBranch}`)
+                  : (info.existsOnDisk && info.cherryMerged
+                    ? h('span', { className: 'dc-badge dc-badge-warn' }, '疑似已合并（待核对）')
+                    : (info.existsOnDisk && info.unmergedCommits !== null
+                      ? h('span', { className: info.unmergedCommits > 0 ? 'dc-badge dc-badge-warn' : 'dc-badge dc-badge-muted' },
+                        info.unmergedCommits > 0 ? `未合并 ${info.unmergedCommits} 提交` : '暂无新提交')
+                      : (info.existsOnDisk && info.commitsAhead !== null
+                        ? h('span', { className: info.commitsAhead > 0 ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
+                          info.commitsAhead > 0 ? `领先 ${info.commitsAhead} 提交` : '暂无新提交')
+                        : null))),
                 h('span', { className: wt.hasMeta ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-muted' },
                   wt.hasMeta ? '有元数据' : '无元数据'),
               ),
@@ -2058,7 +2093,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'dc-stat-box' },
                 h('span', { className: 'dc-stat-label' }, '检查点与并发'),
                 h('span', { className: 'dc-stat-value' }, `${checkpoints.count} 份 (${checkpoints.totalMb} MB)`),
-                h('span', { className: 'dc-stat-sub' }, `运行 ${state.concurrency?.activeTasks || 0} · 锁目录 ${state.concurrency?.lockedWorkspaces || 0}`),
+                h('span', { className: 'dc-stat-sub' }, `运行 ${Math.max(state.concurrency?.activeTasks || 0, runningCount)} · 锁目录 ${state.concurrency?.lockedWorkspaces || 0}`),
               ),
             ),
 
@@ -2581,12 +2616,15 @@ window.__ModuleLoader__.load({
           ),
 
             // Upgraded Worktree panel inside Tasks tab
-            worktrees.length > 0 ? h('div', { className: 'dc-card' },
+            (worktrees.length > 0 || autoCleanedWorktrees.length > 0) ? h('div', { className: 'dc-card' },
               h('div', { className: 'dc-card-title' },
                 h('span', null, `隔离 Worktree 管理 (${worktrees.length})`),
                 worktreeSummary ? h('span', { className: 'dc-sub' }, worktreeSummary) : null,
               ),
-              renderWorktreeList(),
+              autoCleanedWorktrees.length > 0 ? h('div', { className: 'dc-sub', style: { color: '#16a34a' } },
+                `✓ 已自动删除 ${autoCleanedWorktrees.length} 个已合并干净 Worktree：${autoCleanedWorktrees.slice(0, 5).map((x) => `${x.branchName || x.id} → ${x.targetBranch || 'main'}`).join('、')}`,
+              ) : null,
+              worktrees.length > 0 ? renderWorktreeList() : null,
             ) : null,
 
             // Cold Archive Search Card

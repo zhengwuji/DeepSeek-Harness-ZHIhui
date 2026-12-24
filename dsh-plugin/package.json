@@ -1,7 +1,7 @@
 {
   "name": "dsh-commander",
-  "version": "5.0.0",
-  "description": "DSH 远程指挥中心 v5：4-Tab 调度台、手选模型与角色自动路由、主/备故障切换与模型健康断路器、自动验收门禁（兼容 && 与进程树回收）、远程审批闭环、Unified Diff 与单文件回滚、SSE 实时流、项目级 Profile、任务模板与排队优先级、崩溃恢复、统计导出、同仓库 Git Worktree 隔离并行与合并、以及多 AI 客户端一键写入配置。",
+  "version": "8.0.0",
+  "description": "DSH 远程指挥中心 v8：4-Tab 调度台、手选模型与角色自动路由、主/备故障切换与模型健康断路器、自动验收门禁（兼容 && 与进程树回收）、远程审批闭环、Unified Diff 与单文件回滚、SSE 实时流、项目级 Profile、任务模板与排队优先级、崩溃恢复、统计导出、同仓库 Git Worktree 隔离并行与合并、以及多 AI 客户端一键写入配置。",
   "icon": "icon.svg",
   "license": "MIT",
   "type": "module",
