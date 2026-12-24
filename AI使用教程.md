@@ -1,4 +1,4 @@
-# DSH Commander (`dsh-commander` v2) — AI 协同使用教程
+# DSH Commander (`dsh-commander` v3) — AI 协同使用教程
 
 > 本文档面向接入本项目的 **外部 AI 助手 / Agent**（如 Antigravity、Claude Code、Codex、Cursor、Windsurf 或自研 Agent），帮助你快速接入并通过本机安全桥接指挥 **DSH Desktop** 完成开发、验收、审批、审核与交付闭环。
 

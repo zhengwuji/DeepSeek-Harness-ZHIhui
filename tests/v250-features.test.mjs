@@ -413,4 +413,28 @@ describe('panel SSE live refresh regression', () => {
     assert.match(clientSrc, /hasRunning\s*=\s*\(state\?\.tasks\s*\|\|\s*\[\]\)\.some/);
     assert.match(clientSrc, /tasksFetchedAt/);
   });
+
+  it('formats token counts with Chinese units (亿 / 万) instead of M/K', () => {
+    const clientSrc = fs.readFileSync(
+      path.resolve('dsh-plugin/lib/client.js'),
+      'utf8',
+    );
+    const fnMatch = clientSrc.match(/function formatTokens\(n\)\s*\{[\s\S]*?\n    \}/);
+    assert.ok(fnMatch, 'formatTokens function should exist in client.js');
+    // eslint-disable-next-line no-new-func
+    const formatTokens = new Function(`${fnMatch[0]}; return formatTokens;`)();
+    assert.equal(formatTokens(0), '0');
+    assert.equal(formatTokens(9500), '9500');
+    assert.equal(formatTokens(10000), '1.0万');
+    assert.equal(formatTokens(12345), '1.2万');
+    assert.equal(formatTokens(999499), '99.9万');
+    assert.equal(formatTokens(999500), '100万');
+    assert.equal(formatTokens(2593836), '259万');
+    assert.equal(formatTokens(5911599), '591万');
+    assert.equal(formatTokens(28533134), '2853万');
+    assert.equal(formatTokens(99994999), '9999万');
+    assert.equal(formatTokens(99995000), '1.00亿');
+    assert.equal(formatTokens(100958624), '1.01亿');
+    assert.equal(formatTokens(137787903), '1.38亿');
+  });
 });

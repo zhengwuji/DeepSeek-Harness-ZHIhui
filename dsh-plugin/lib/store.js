@@ -6,7 +6,7 @@ import { normalizeSafetyGlobs } from './safety-guard.js';
 import { DEFAULT_WEBHOOK_EVENTS, WEBHOOK_TYPES } from './webhook-notifier.js';
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '2.0.0';
+export const PLUGIN_VERSION = '3.0.0';
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
 export const MAX_FALLBACK_MODELS = 3;

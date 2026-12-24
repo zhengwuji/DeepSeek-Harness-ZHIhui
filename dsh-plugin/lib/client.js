@@ -1,5 +1,5 @@
 /**
- * DSH Commander v2 浏览器端 UI（零构建产物）。
+ * DSH Commander v3 浏览器端 UI（零构建产物）。
  * - 左侧栏「指挥中心」（sidebar.panellist + main，4-Tab 模块化界面）
  * - 插件页行内配置卡片（plugins.row.config）
  */
@@ -345,9 +345,14 @@ window.__ModuleLoader__.load({
 
     function formatTokens(n) {
       const v = Number(n) || 0;
-      if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
-      if (v >= 1000) return `${(v / 1000).toFixed(1)}K`;
-      return String(v);
+      const abs = Math.abs(v);
+      if (abs >= 99995000) return `${(v / 100000000).toFixed(2)}亿`;
+      if (abs >= 10000) {
+        const wan = v / 10000;
+        const r1 = Math.abs(Number(wan.toFixed(1)));
+        return `${r1 >= 100 ? Math.round(wan) : wan.toFixed(1)}万`;
+      }
+      return String(Math.round(v));
     }
 
     function formatDuration(sec) {
@@ -1552,7 +1557,7 @@ window.__ModuleLoader__.load({
       }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
 
       if (loading || !state || !draft || !numInputs) {
-        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v2...');
+        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v3...');
       }
 
       const groups = state.catalog?.groups || [];
