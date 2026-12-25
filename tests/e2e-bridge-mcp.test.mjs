@@ -419,7 +419,7 @@ describe('E2E: Bridge + Adapter + Panel Routes + real MCP stdio server', () => {
       const init = await mcp.rpc('initialize', { protocolVersion: '2024-11-05' });
       assert.equal(init.result.serverInfo.version, expectedSemver);
       const toolsResp = await mcp.rpc('tools/list');
-      assert.equal(toolsResp.result.tools.length, 31);
+      assert.equal(toolsResp.result.tools.length, 34);
 
       // 2. dsh_status & concurrency sanity (queuedTasks must be 0 when idle)
       const st = await mcp.callTool('dsh_status');

@@ -1,4 +1,4 @@
-# dsh-commander (v8)
+# dsh-commander (v10)
 
 DSH Desktop 本地远程指挥中心插件：为外部 AI 客户端提供本机 `127.0.0.1` + Bearer Token HTTP/SSE 桥接，并在 DSH 左侧栏提供 4-Tab「指挥中心」调度台。
 

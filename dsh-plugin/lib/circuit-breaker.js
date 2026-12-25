@@ -291,6 +291,34 @@ export class ModelCircuitBreaker {
     };
   }
 
+  /**
+   * Pure read-only inspection of candidate model health states.
+   * Never mutates `probeInFlight` or consumes a half-open probe slot.
+   */
+  peekCandidates(candidates = []) {
+    const now = Date.now();
+    const { ordered, skippedCooling } = this.orderCandidates(candidates);
+    const details = candidates.map((c) => {
+      const key = toModelKey(c);
+      const entry = key ? this.entries.get(key) : null;
+      const formatted = entry ? this.formatEntry(entry, now) : {
+        modelKey: key,
+        state: 'closed',
+        coolingDown: false,
+        remainingSec: 0,
+        failures: 0,
+        lastError: '',
+        probeInFlight: false,
+      };
+      return {
+        ...c,
+        modelKey: key,
+        health: formatted,
+      };
+    });
+    return { ordered, skippedCooling, details };
+  }
+
   reset(modelOrKey = '') {
     const key = toModelKey(modelOrKey);
     if (key) {

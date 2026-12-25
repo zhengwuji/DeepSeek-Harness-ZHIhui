@@ -1,5 +1,5 @@
 /**
- * DSH Commander v8 浏览器端 UI（零构建产物）。
+ * DSH Commander v10 浏览器端 UI（零构建产物）。
  * - 左侧栏「指挥中心」（sidebar.panellist + main，4-Tab 模块化界面）
  * - 插件页行内配置卡片（plugins.row.config）
  */
@@ -42,6 +42,7 @@ window.__ModuleLoader__.load({
       resetModelHealth: '/api/dsh-commander.reset-model-health',
       gcCheckpoints: '/api/dsh-commander.gc-checkpoints',
       profiles: '/api/dsh-commander.profiles',
+      preview: '/api/dsh-commander.preview',
       worktreeCleanup: '/api/dsh-commander.worktree-cleanup',
       worktreeMerge: '/api/dsh-commander.worktree-merge',
       queue: '/api/dsh-commander.queue',
@@ -733,6 +734,8 @@ window.__ModuleLoader__.load({
       const [quickTemplateId, setQuickTemplateId] = useState('');
       const [quickPriority, setQuickPriority] = useState('0');
       const [dispatching, setDispatching] = useState(false);
+      const [previewing, setPreviewing] = useState(false);
+      const [previewPlan, setPreviewPlan] = useState(null);
       const [newProfile, setNewProfile] = useState({ name: '', matchCwd: '', workspaceId: '', verifyCommand: '', maxTaskTokens: '' });
       const [newPrice, setNewPrice] = useState({ modelKey: '', inputPerM: '', outputPerM: '' });
       const [sseStatus, setSseStatus] = useState('connecting');
@@ -1114,32 +1117,71 @@ window.__ModuleLoader__.load({
         }
       };
 
-      const handleQuickDispatch = async (promptOverride = '') => {
+      const buildQuickDispatchPayload = (promptOverride = '') => {
         const rawPrompt = (promptOverride || quickPrompt).trim();
-        if (!rawPrompt) {
-          showToast('请先输入测试派单内容', true);
-          return;
-        }
         const tpl = quickTemplateId ? templates.find((t) => t.id === quickTemplateId) : null;
         const prefix = tpl?.promptPrefix && !promptOverride ? String(tpl.promptPrefix).trim() : '';
         const prompt = prefix ? `${prefix}\n\n${rawPrompt}` : rawPrompt;
         const verifyCmd = quickVerify.trim() || (tpl?.verifyCommand || '').trim();
         const priorityVal = Number(quickPriority);
+        return {
+          rawPrompt,
+          payload: {
+            prompt,
+            ...(quickCwd.trim() ? { cwd: quickCwd.trim() } : {}),
+            ...(verifyCmd ? { verifyCommand: verifyCmd } : {}),
+            ...(tpl?.role ? { role: tpl.role } : {}),
+            ...(tpl?.id ? { templateId: tpl.id } : {}),
+            ...(Number.isFinite(priorityVal) && priorityVal !== 0 ? { priority: priorityVal } : {}),
+            wait: false,
+          },
+        };
+      };
+
+      const handlePreviewDispatch = async () => {
+        const { rawPrompt, payload } = buildQuickDispatchPayload();
+        setPreviewing(true);
+        try {
+          const res = await apiRequest(ROUTES.preview, {
+            method: 'POST',
+            body: JSON.stringify({ ...payload, prompt: rawPrompt || '(预览配置)' }),
+          });
+          setPreviewPlan(res);
+        } catch (err) {
+          showToast(`预览失败：${err.message}`, true);
+        } finally {
+          setPreviewing(false);
+        }
+      };
+
+      const handleQuickDispatch = async (promptOverride = '') => {
+        const { rawPrompt, payload } = buildQuickDispatchPayload(promptOverride);
+        if (!rawPrompt) {
+          showToast('请先输入测试派单内容', true);
+          return;
+        }
         setDispatching(true);
         try {
+          if (previewPlan?.planDigest && !promptOverride) {
+            try {
+              const latestPlan = await apiRequest(ROUTES.preview, {
+                method: 'POST',
+                body: JSON.stringify(payload),
+              });
+              if (latestPlan?.planDigest && latestPlan.planDigest !== previewPlan.planDigest) {
+                setPreviewPlan(latestPlan);
+                showToast('检测到派单配置已变化，已按最新配置提交');
+              }
+            } catch { /* non-blocking drift check */ }
+          }
           const res = await apiRequest(ROUTES.dispatch, {
             method: 'POST',
-            body: JSON.stringify({
-              prompt,
-              ...(quickCwd.trim() ? { cwd: quickCwd.trim() } : {}),
-              ...(verifyCmd ? { verifyCommand: verifyCmd } : {}),
-              ...(tpl?.role ? { role: tpl.role } : {}),
-              ...(tpl?.id ? { templateId: tpl.id } : {}),
-              ...(Number.isFinite(priorityVal) && priorityVal !== 0 ? { priority: priorityVal } : {}),
-              wait: false,
-            }),
+            body: JSON.stringify(payload),
           });
-          if (!promptOverride) setQuickPrompt('');
+          if (!promptOverride) {
+            setQuickPrompt('');
+            setPreviewPlan(null);
+          }
           showToast(`已派发任务「${res.title || res.sessionId}」，可切换「任务监控」查看实时日志`);
           setActiveTab('tasks');
           void loadLiveState();
@@ -1734,7 +1776,7 @@ window.__ModuleLoader__.load({
       }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
 
       if (loading || !state || !draft || !numInputs) {
-        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v8...');
+        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v10...');
       }
 
       const groups = state.catalog?.groups || [];
@@ -2239,11 +2281,36 @@ window.__ModuleLoader__.load({
               })() : null,
               h('div', { className: 'dc-row' },
                 h('button', {
+                  className: 'dc-btn',
+                  disabled: previewing,
+                  onClick: () => void handlePreviewDispatch(),
+                }, previewing ? '预览中...' : '预览'),
+                h('button', {
                   className: 'dc-btn dc-btn-primary',
                   disabled: dispatching || !quickPrompt.trim(),
                   onClick: () => void handleQuickDispatch(),
                 }, dispatching ? '派单中...' : '立即派发给 DSH'),
               ),
+              previewPlan ? h('div', { className: 'dc-card', style: { marginTop: '8px', padding: '10px 12px', fontSize: '12px' } },
+                h('div', { className: 'dc-row', style: { justifyContent: 'space-between', marginBottom: '6px' } },
+                  h('strong', null, `派单配置预览（只读 · 摘要 ${previewPlan.planDigest || '-'}）`),
+                  h('button', { className: 'dc-btn dc-btn-sm', onClick: () => setPreviewPlan(null) }, '收起'),
+                ),
+                h('div', { className: 'dc-grid-2', style: { gap: '4px 12px' } },
+                  h('span', null, `目录：${previewPlan.cwd?.value || '(空)'}（来源：${previewPlan.cwd?.source || 'none'}）`),
+                  h('span', null, `模型：${previewPlan.model?.value || '(无)'}（来源：${previewPlan.model?.source || 'none'}）`),
+                  h('span', null, `角色：${previewPlan.role?.value || '默认'}（来源：${previewPlan.role?.source || 'default'}）`),
+                  h('span', null, `权限：${previewPlan.permissionPreset?.value || '默认'}（来源：${previewPlan.permissionPreset?.source || 'default'}）`),
+                  h('span', null, `验收：${previewPlan.verifyCommand?.value || '无'}（来源：${previewPlan.verifyCommand?.source || 'default'}）`),
+                  h('span', null, `护栏：${previewPlan.safetyMode?.value || 'warn'}（来源：${previewPlan.safetyMode?.source || 'global'}）`),
+                  h('span', null, `优先级：${previewPlan.priority?.value ?? 0}（来源：${previewPlan.priority?.source || 'default'}）`),
+                  h('span', null, `预算熔断：${previewPlan.budgetGuard?.enabled?.value ? `开启 (${previewPlan.budgetGuard.maxTaskTokens?.value} tok)` : '关闭'}`),
+                ),
+                Array.isArray(previewPlan.warnings) && previewPlan.warnings.length > 0
+                  ? h('div', { style: { marginTop: '6px', color: '#d97706' } },
+                    previewPlan.warnings.map((w, idx) => h('div', { key: `${w.code || 'w'}_${idx}` }, `提示：${w.message}`)))
+                  : null,
+              ) : null,
             ),
 
             // Charts & Export Report

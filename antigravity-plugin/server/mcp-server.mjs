@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio server for DSH Commander (v8).
+ * Zero-dependency MCP stdio server for DSH Commander (v10).
  * Connects to the local DSH Desktop `dsh-commander` plugin bridge
  * via `%APPDATA%/dsh-desktop/harness/dsh-commander/bridge.json`.
  */
@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER_NAME = 'dsh-commander';
-const SERVER_VERSION = '8.0.0';
+const SERVER_VERSION = '10.0.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 
 const FALLBACK_WORKFLOW_PROMPT = [
@@ -311,20 +311,54 @@ const TOOLS = [
         reasoningEffort: { type: 'string', description: '可选：覆盖推理强度。' },
         templateId: { type: 'string', description: '可选：任务模板 ID（可通过 dsh_manage_templates 查询）。' },
         priority: { type: 'integer', minimum: -10, maximum: 10, description: '可选：任务排队优先级（-10 到 10，数值越大越优先，默认 0）。' },
+        requestKey: { type: 'string', description: '可选：幂等请求键。断线重试传相同 requestKey 和相同内容会复用原会话而不重复派单；同键不同内容返回 409。' },
       },
       required: ['prompt'],
       additionalProperties: false,
     },
   },
   {
-    name: 'dsh_dispatch_batch',
-    description:
-      '一次派发多个任务（最多 10 个）。支持 id + dependsOn DAG 依赖编排（自动拓扑校验、防成环、前置完成后解锁下游并传递摘要上下文）；不同目录并发执行，同目录默认串行排队防覆盖；设置 isolateWorktree=true 时可为同一 Git 仓库自动创建独立 worktree 并行开发与验收。',
+    name: 'dsh_preview_dispatch',
+    description: '只读预览单任务派单的最终生效配置（含 cwd、模型与健康冷却快照、角色、权限、验收命令、护栏、预算及每项来源），不创建会话/工作树/检查点，也不消耗半开探测名额。',
     inputSchema: {
       type: 'object',
       properties: {
-        wait: { type: 'boolean', description: '是否等待全部任务完成，默认 true。' },
+        prompt: { type: 'string', description: '可选：任务提示词（用于模板前缀与摘要计算）。' },
+        cwd: { type: 'string', description: '可选：目标项目目录。' },
+        workspaceId: { type: 'string', description: '可选：工作区 ID。' },
+        sessionId: { type: 'string', description: '可选：追问既有会话时传入。' },
+        title: { type: 'string' },
+        role: { type: 'string', enum: ['coding', 'vision', 'reasoning'] },
+        images: { type: 'array', items: { type: 'string' } },
+        verifyCommand: { type: 'string' },
+        fastVerifyCommand: { type: 'string' },
+        fullVerifyCommand: { type: 'string' },
+        blockedPathGlobs: { type: 'array', items: { type: 'string' } },
+        maxChangedFiles: { type: 'integer', minimum: 0 },
+        safetyMode: { type: 'string', enum: ['warn', 'block'] },
+        maxVerifyRetries: { type: 'number' },
+        permissionPreset: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        reasoningEffort: { type: 'string' },
+        autoContinue: { type: 'boolean' },
+        templateId: { type: 'string' },
+        priority: { type: 'integer', minimum: -10, maximum: 10 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_dispatch_batch',
+    description:
+      '一次派发多个任务（最多 10 个）。支持 id + dependsOn DAG 依赖编排（前置未完成/等待审批时暂停下游）；设置 isolateWorktree=true 可创建独立 Git worktree；设置 requireIsolation=true 严格隔离（创建失败则停止该项不回退原目录）；设置 async=true 立即返回 batchId 供 dsh_get_batch / dsh_cancel_batch 查询与取消。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        wait: { type: 'boolean', description: '是否等待全部任务完成，默认 true（有 DAG 依赖或任一子项 wait=true 时按有效等待计算超时）。' },
+        async: { type: 'boolean', description: '可选：异步启动整批任务并立即返回 batchId（走 POST /v1/batches），默认 false。' },
         isolateWorktree: { type: 'boolean', description: '可选：为同仓库并行任务自动创建独立 Git worktree 隔离分支并发执行，默认 false。' },
+        requireIsolation: { type: 'boolean', description: '可选：严格隔离模式。为 true 时隐含 isolateWorktree=true（显式传 false 返回 400），创建隔离失败直接停止该项不回退原目录。' },
         tasks: {
           type: 'array',
           description: '子任务列表（1-10 个）。',
@@ -692,8 +726,32 @@ const TOOLS = [
     },
   },
   {
+    name: 'dsh_get_batch',
+    description: '查询批量任务（batchId）的实时进度、各节点 sessionId、取消状态与分类统计明细。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batchId: { type: 'string', description: '批量任务 ID。' },
+      },
+      required: ['batchId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_cancel_batch',
+    description: '显式取消整批任务（batchId）：阻止未开始/排队中子任务启动，并对已启动节点调用取消，逐项报告取消状态；重复取消幂等。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batchId: { type: 'string', description: '批量任务 ID。' },
+      },
+      required: ['batchId'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'dsh_search_archive',
-    description: '检索从热列表淘汰到冷归档（tasks-archive.jsonl）的历史任务记录。',
+    description: '检索从热列表淘汰到冷归档（tasks-archive.jsonl）的历史任务记录；支持 mode="page" 尾部按块游标翻页。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -701,6 +759,8 @@ const TOOLS = [
         status: { type: 'string', description: '按状态筛选（如 idle / error / budget-tripped）。' },
         project: { type: 'string', description: '按项目路径或工作区 ID 筛选。' },
         limit: { type: 'integer', minimum: 1, maximum: 200, description: '返回最大条数，默认 50。' },
+        mode: { type: 'string', enum: ['page'], description: '可选：设为 "page" 启用尾部按块读取与游标翻页（返回 hasMore 与 nextCursor）。' },
+        cursor: { type: 'string', description: '可选：翻页游标（与 mode="page" 配合使用）。' },
       },
       additionalProperties: false,
     },
@@ -791,6 +851,7 @@ async function executeTool(name, args = {}, ctx = {}) {
         reasoningEffort: args.reasoningEffort, wait, autoContinue: args.autoContinue,
         templateId: args.templateId,
         priority: args.priority !== undefined && args.priority !== null ? Number(args.priority) : undefined,
+        ...(args.requestKey ? { requestKey: String(args.requestKey) } : {}),
         timeoutMs: timeoutSec * 1000,
       };
       // Allow extra headroom for verify retries on top of wait timeout
@@ -804,34 +865,60 @@ async function executeTool(name, args = {}, ctx = {}) {
       }
     }
 
+    case 'dsh_preview_dispatch': {
+      return await callBridge('POST', '/v1/dispatch/preview', { ...args }, 15000, signal);
+    }
+
     case 'dsh_dispatch_batch': {
       const wait = args.wait !== false;
-      const isolateWorktree = Boolean(args.isolateWorktree);
+      const runAsync = Boolean(args.async);
+      const isolateWorktree = args.isolateWorktree;
+      const requireIsolation = args.requireIsolation;
       const tasks = (args.tasks || []).map((t) => ({
         ...t,
         timeoutMs: Math.min(Math.max(Number(t.timeoutSec) || 180, 5), 300) * 1000,
       }));
+      const batchPayload = {
+        tasks,
+        wait,
+        ...(isolateWorktree !== undefined ? { isolateWorktree: Boolean(isolateWorktree) } : {}),
+        ...(requireIsolation !== undefined ? { requireIsolation: Boolean(requireIsolation) } : {}),
+      };
+      if (runAsync) {
+        return await callBridge('POST', '/v1/batches', batchPayload, 30000, signal);
+      }
+      // Unified effectiveWait: DAG edges or any child with wait=true require waiting timeout sizing
+      const hasDag = tasks.some((t) => Array.isArray(t?.dependsOn) && t.dependsOn.length > 0);
+      const effectiveWait = hasDag || wait || tasks.some((t) => t?.wait === true);
       // Dynamically size HTTP timeout for serial / queued batches up to 30 minutes
       const sumTimeoutMs = tasks.reduce((acc, t) => acc + t.timeoutMs, 0);
-      const httpTimeout = wait ? Math.min(Math.max(sumTimeoutMs + 60000, 180000), 1800000) : 60000;
+      const httpTimeout = effectiveWait ? Math.min(Math.max(sumTimeoutMs + 60000, 180000), 1800000) : 60000;
       const progressState = { step: 0 };
       if (progressToken !== undefined && progressToken !== null) {
         progressState.step += 1;
         emitProgress(progressToken, progressState.step, `正在派发批量任务（共 ${tasks.length} 项）...`);
       }
-      const stopSse = wait ? startSseProgressBridge(null, progressToken, progressState) : () => {};
-      const stopTicker = wait ? startProgressTicker(progressToken, `批量任务执行中（${tasks.length} 项）`, progressState) : () => {};
+      const stopSse = effectiveWait ? startSseProgressBridge(null, progressToken, progressState) : () => {};
+      const stopTicker = effectiveWait ? startProgressTicker(progressToken, `批量任务执行中（${tasks.length} 项）`, progressState) : () => {};
       try {
-        const res = await callBridge('POST', '/v1/dispatch-batch', { tasks, wait, isolateWorktree }, httpTimeout, signal);
+        const res = await callBridge('POST', '/v1/dispatch-batch', batchPayload, httpTimeout, signal);
         if (progressToken !== undefined && progressToken !== null) {
           progressState.step += 1;
-          emitProgress(progressToken, progressState.step, wait ? `批量任务已完成（${tasks.length} 项）` : `批量任务已入队（${tasks.length} 项）`);
+          emitProgress(progressToken, progressState.step, effectiveWait ? `批量任务已返回（${tasks.length} 项）` : `批量任务已入队（${tasks.length} 项）`);
         }
         return res;
       } finally {
         stopTicker();
         stopSse();
       }
+    }
+
+    case 'dsh_get_batch': {
+      return await callBridge('GET', `/v1/batches/${encodeURIComponent(String(args.batchId))}`, undefined, 15000, signal);
+    }
+
+    case 'dsh_cancel_batch': {
+      return await callBridge('POST', `/v1/batches/${encodeURIComponent(String(args.batchId))}/cancel`, {}, 30000, signal);
     }
 
     case 'dsh_wait_session': {
@@ -1067,6 +1154,8 @@ async function executeTool(name, args = {}, ctx = {}) {
       if (args.status) qs.set('status', String(args.status));
       if (args.project) qs.set('project', String(args.project));
       if (args.limit) qs.set('limit', String(args.limit));
+      if (args.mode) qs.set('mode', String(args.mode));
+      if (args.cursor) qs.set('cursor', String(args.cursor));
       const suffix = qs.toString() ? `?${qs.toString()}` : '';
       return await callBridge('GET', `/v1/archive${suffix}`, undefined, 15000, signal);
     }

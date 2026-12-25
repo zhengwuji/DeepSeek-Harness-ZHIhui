@@ -29,6 +29,7 @@ export const PANEL_ROUTES = Object.freeze({
   resetModelHealth: '/api/dsh-commander.reset-model-health',
   gcCheckpoints: '/api/dsh-commander.gc-checkpoints',
   profiles: '/api/dsh-commander.profiles',
+  preview: '/api/dsh-commander.preview',
   dispatch: '/api/dsh-commander.dispatch',
   installClient: '/api/dsh-commander.install-client',
   testNotify: '/api/dsh-commander.test-notify',
@@ -249,6 +250,25 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
         });
       } catch (err) {
         return jsonResponse(errorStatus(err, 400), { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  });
+
+  register.call(connection.fetch, {
+    path: PANEL_ROUTES.preview,
+    methods: ['POST'],
+    requestBody: 'buffered',
+    fetch: async (request) => {
+      try {
+        const body = await readBody(request);
+        const plan = await adapter.previewDispatch(body || {});
+        return jsonResponse(200, { ok: true, ...plan });
+      } catch (err) {
+        return jsonResponse(errorStatus(err), {
+          ok: false,
+          ...(err?.code ? { code: err.code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
   });
@@ -747,15 +767,21 @@ export function registerPanelRoutes(ctx, adapter, store, bridge, logger) {
     fetch: async (request) => {
       try {
         const url = new URL(request.url, 'http://127.0.0.1');
-        const res = adapter.searchArchivedTasks({
+        const res = await adapter.searchArchivedTasks({
           query: url.searchParams.get('query') || '',
           status: url.searchParams.get('status') || '',
           project: url.searchParams.get('project') || '',
           limit: Number(url.searchParams.get('limit')) || 50,
+          mode: url.searchParams.get('mode') || '',
+          cursor: url.searchParams.get('cursor') || '',
         });
         return jsonResponse(200, { ok: true, stats: adapter.getArchiveStats(), ...res });
       } catch (err) {
-        return jsonResponse(errorStatus(err), { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return jsonResponse(errorStatus(err), {
+          ok: false,
+          ...(err?.code ? { code: err.code } : {}),
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
   });

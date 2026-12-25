@@ -623,11 +623,14 @@ export class CommanderBridgeServer {
         const query = url.searchParams.get('query') || '';
         const status = url.searchParams.get('status') || '';
         const project = url.searchParams.get('project') || '';
+        const mode = url.searchParams.get('mode') || '';
+        const cursor = url.searchParams.get('cursor') || '';
         const limit = clampQueryInt(url.searchParams.get('limit'), 50, 1, 200);
+        const searchRes = await this.adapter.searchArchivedTasks({ query, status, project, limit, mode, cursor });
         return sendJson(res, 200, {
           ok: true,
           stats: this.adapter.getArchiveStats(),
-          ...this.adapter.searchArchivedTasks({ query, status, project, limit }),
+          ...searchRes,
         }, corsHeaders);
       }
 
@@ -650,6 +653,12 @@ export class CommanderBridgeServer {
         return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
       }
 
+      if (method === 'POST' && pathname === '/v1/dispatch/preview') {
+        const body = await readJsonBody(req);
+        const plan = await this.adapter.previewDispatch(body || {});
+        return sendJson(res, 200, { ok: true, ...plan }, corsHeaders);
+      }
+
       if (method === 'POST' && pathname === '/v1/dispatch') {
         const body = await readJsonBody(req);
         const dispatchPayload = {
@@ -657,14 +666,44 @@ export class CommanderBridgeServer {
           ...(body?.templateId !== undefined ? { templateId: body.templateId } : {}),
           ...(body?.priority !== undefined ? { priority: body.priority } : {}),
         };
-        const result = await this.adapter.dispatchTask(dispatchPayload, reqAbort.signal);
+        const clientSource = String(req.headers['x-dsh-caller'] || body?.clientSource || 'bridge').trim();
+        const result = await this.adapter.dispatchTask(dispatchPayload, reqAbort.signal, { clientSource });
         return sendJson(res, 200, { ok: true, ...result }, corsHeaders);
       }
 
       if (method === 'POST' && pathname === '/v1/dispatch-batch') {
         const body = await readJsonBody(req);
+        if (body?.requireIsolation !== undefined && typeof body.requireIsolation !== 'boolean') {
+          return sendJson(res, 400, { ok: false, code: 'INVALID_REQUIRE_ISOLATION', error: 'requireIsolation must be a boolean' });
+        }
         const result = await this.adapter.dispatchBatch(body);
         return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      if (method === 'POST' && pathname === '/v1/batches') {
+        const body = await readJsonBody(req);
+        if (body?.requireIsolation !== undefined && typeof body.requireIsolation !== 'boolean') {
+          return sendJson(res, 400, { ok: false, code: 'INVALID_REQUIRE_ISOLATION', error: 'requireIsolation must be a boolean' });
+        }
+        const result = await this.adapter.startBatchAsync(body || {});
+        return sendJson(res, 202, { ok: true, ...result });
+      }
+
+      const batchMatch = pathname.match(/^\/v1\/batches\/([^/]+)(\/cancel)?$/);
+      if (batchMatch) {
+        const batchId = decodeURIComponent(batchMatch[1]);
+        const isCancel = Boolean(batchMatch[2]);
+        if (method === 'GET' && !isCancel) {
+          const batch = this.adapter.getBatchStatus(batchId);
+          if (!batch) {
+            return sendJson(res, 404, { ok: false, code: 'BATCH_NOT_FOUND', error: `Batch "${batchId}" not found` });
+          }
+          return sendJson(res, 200, { ok: true, batch });
+        }
+        if (method === 'POST' && isCancel) {
+          const result = await this.adapter.cancelBatch(batchId);
+          return sendJson(res, 200, result);
+        }
       }
 
       if (method === 'POST' && pathname === '/v1/followup') {
@@ -783,7 +822,11 @@ export class CommanderBridgeServer {
       const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
       const message = err instanceof Error ? err.message : String(err);
       this.logger?.warn?.(`[dsh-commander] bridge error (${status}): ${message}`);
-      return sendJson(res, status, { ok: false, error: message });
+      return sendJson(res, status, {
+        ok: false,
+        ...(err?.code ? { code: err.code } : {}),
+        error: message,
+      });
     }
   }
 }

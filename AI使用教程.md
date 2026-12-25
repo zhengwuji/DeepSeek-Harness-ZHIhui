@@ -1,4 +1,4 @@
-# DSH Commander (`dsh-commander` v8) — AI 协同使用教程
+# DSH Commander (`dsh-commander` v10) — AI 协同使用教程
 
 > 本文档面向接入本项目的 **外部 AI 助手 / Agent**（如 Antigravity、Claude Code、Codex、Cursor、Windsurf 或自研 Agent），帮助你快速接入并通过本机安全桥接指挥 **DSH Desktop** 完成开发、验收、审批、审核与交付闭环。
 
@@ -10,7 +10,7 @@
    - DSH Desktop 内运行的插件 `dsh-commander` 会启动一个仅监听本机回环地址的鉴权 HTTP/SSE 桥接服务（默认 `http://127.0.0.1:19731`，若端口被占用则自动回退到可用端口），并将端口与随机 Bearer Token 写入桥接文件：
      - Windows 默认路径：`%APPDATA%\dsh-desktop\harness\dsh-commander\bridge.json`
      - 可通过环境变量 `DSH_COMMANDER_BRIDGE_FILE` 覆盖该路径。
-   - 外部 AI 客户端通过零依赖 MCP stdio 服务 [`antigravity-plugin/server/mcp-server.mjs`](antigravity-plugin/server/mcp-server.mjs) 连接该桥接，共暴露 **31 个 MCP 工具** 与 **1 个 Prompt（`dsh_commander_workflow`）**；也支持直接读取 `bridge.json` 调用 `/v1/*` HTTP/SSE 接口。
+   - 外部 AI 客户端通过零依赖 MCP stdio 服务 [`antigravity-plugin/server/mcp-server.mjs`](antigravity-plugin/server/mcp-server.mjs) 连接该桥接，共暴露 **34 个 MCP 工具** 与 **1 个 Prompt（`dsh_commander_workflow`）**；也支持直接读取 `bridge.json` 调用 `/v1/*` HTTP/SSE 接口。
 
 2. **前提检查**：
    - 确保本机 **DSH Desktop** 已启动且 `dsh-commander` 插件处于启用状态。
@@ -98,7 +98,7 @@
 
 ---
 
-## 五、31 个 MCP 工具速查表
+## 五、34 个 MCP 工具速查表
 
 ### 1. 状态、模型与配置管理（6 个）
 | 工具名 | 用途 | 关键参数 |
@@ -114,7 +114,10 @@
 | 工具名 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
 | `dsh_dispatch_task` | 派发单任务（默认等待完成并跑自动验收门禁，支持 SSE 实时进度） | **必填** `prompt`；常用 `cwd`、`workspaceId`、`title`、`role`、`templateId`、`priority`、`images`、`verifyCommand`、`maxVerifyRetries`、`wait`、`autoContinue`、`timeoutSec` |
-| `dsh_dispatch_batch` | 批量派单（最多 10 个，支持同仓库 Worktree 隔离并行） | **必填** `tasks[]`；可选 `wait`、`isolateWorktree` |
+| `dsh_dispatch_batch` | 批量派单（最多 10 个，支持同仓库 Worktree 严格隔离与异步取消） | **必填** `tasks[]`；可选 `wait`、`async`、`isolateWorktree`、`requireIsolation` |
+| `dsh_preview_dispatch` | 只读预览单任务最终配置与来源（不建会话/工作树、不耗探测名额） | 可选 `cwd`、`prompt`、`templateId`、`role`、`verifyCommand` 等 |
+| `dsh_get_batch` | 查询批量任务（`batchId`）进度、各节点状态与分类明细 | **必填** `batchId` |
+| `dsh_cancel_batch` | 显式取消整批任务（阻止未启动节点并取消已启动节点，幂等） | **必填** `batchId` |
 | `dsh_wait_session` | 等待运行中会话完成（支持 SSE→MCP `progress` 实时上报） | **必填** `sessionId`；可选 `afterSeq`、`verifyCommand`、`timeoutSec` |
 | `dsh_followup_task` | 打回返工、报错修复或追加指令（第 2 轮起自动升级深思模型） | **必填** `sessionId`, `prompt`；可选 `images`、`verifyCommand`、`role`、`resetBudget`、`wait`、`timeoutSec` |
 | `dsh_nudge_session` | 催促提前停步的会话继续干完（无需重写需求） | **必填** `sessionId`；可选 `prompt` |
@@ -151,7 +154,7 @@
 ### 6. 冷归档、远程 Webhook 与经验沉淀工具（3 个）
 | 工具名 | 用途 | 关键参数 |
 | :--- | :--- | :--- |
-| `dsh_search_archive` | 检索超出热列表 50 条后自动归档到 `tasks-archive.jsonl` 的历史任务 | `query`, `status`, `project`, `limit` |
+| `dsh_search_archive` | 检索冷归档历史任务（支持 `mode="page"` 尾部按块游标翻页） | `query`, `status`, `project`, `limit`, `mode`, `cursor` |
 | `dsh_test_webhook` | 测试通用/飞书/钉钉/企业微信/Telegram 远程 Webhook 推送 | `webhookType`, `webhookUrl`, `webhookSecret`, `webhookTelegramChatId` |
 | `dsh_promote_task` | 一键将任务沉淀为模板、全局 Profile 或 `.dsh-commander.json` | **必填** `sessionId`；可选 `target`（`template`/`profile`/`repo-file`）, `id`, `name` |
 

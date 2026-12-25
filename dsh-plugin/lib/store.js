@@ -1,12 +1,16 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeSafetyGlobs } from './safety-guard.js';
 import { DEFAULT_WEBHOOK_EVENTS, WEBHOOK_TYPES } from './webhook-notifier.js';
 
+export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+export const ARCHIVE_CHUNK_BYTES = 64 * 1024;
+export const MAX_BATCH_RECORDS = 100;
+
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '8.0.0';
+export const PLUGIN_VERSION = '10.0.0';
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
 export const MAX_FALLBACK_MODELS = 3;
@@ -402,6 +406,8 @@ export class CommanderStore {
     this.templatesPath = path.join(stateDir, 'templates.json');
     this.worktreesPath = path.join(stateDir, 'worktrees.json');
     this.activeTasksPath = path.join(stateDir, 'active-tasks.json');
+    this.idempotencyPath = path.join(stateDir, 'idempotency-keys.json');
+    this.batchesPath = path.join(stateDir, 'batches.json');
     this.checkpointsDir = path.join(stateDir, 'checkpoints');
     this.config = this.loadConfig();
     this.tasks = this.loadTasks();
@@ -1349,33 +1355,348 @@ export class CommanderStore {
     }
   }
 
-  searchArchivedTasks({ query = '', status = '', project = '', limit = 50 } = {}) {
-    if (!fs.existsSync(this.tasksArchivePath)) return { total: 0, items: [] };
+  _makeArchiveFilterHash(query, status, project) {
+    return createHash('sha256')
+      .update(JSON.stringify({ q: query, st: status, proj: project }))
+      .digest('hex')
+      .slice(0, 16);
+  }
+
+  _encodeArchiveCursor(payload) {
+    return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  }
+
+  _decodeArchiveCursor(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+      if (!parsed || typeof parsed !== 'object') return null;
+      const offset = Number(parsed.offset);
+      const snapshotSize = Number(parsed.snapshotSize);
+      if (!Number.isInteger(offset) || offset < 0) return null;
+      if (!Number.isInteger(snapshotSize) || snapshotSize < 0) return null;
+      return {
+        offset,
+        snapshotSize,
+        fileId: String(parsed.fileId || ''),
+        filterHash: String(parsed.filterHash || ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async searchArchivedTasks({ query = '', status = '', project = '', limit = 50, mode = '', cursor = '', chunkSize = ARCHIVE_CHUNK_BYTES } = {}) {
+    const isPage = String(mode || '').toLowerCase() === 'page';
+    if (!fs.existsSync(this.tasksArchivePath)) {
+      return isPage
+        ? { mode: 'page', items: [], hasMore: false, nextCursor: null, snapshotSize: 0, total: null }
+        : { total: 0, items: [] };
+    }
     const q = String(query || '').trim().toLowerCase();
     const st = String(status || '').trim().toLowerCase();
     const proj = String(project || '').trim().toLowerCase();
     const cap = Math.max(1, Math.min(200, Number(limit) || 50));
-    let lines = [];
+    const readBlockSize = Math.max(64, Math.min(4 * 1024 * 1024, Math.floor(Number(chunkSize) || ARCHIVE_CHUNK_BYTES)));
+    const filterHash = this._makeArchiveFilterHash(q, st, proj);
+
+    let fh = null;
     try {
-      lines = fs.readFileSync(this.tasksArchivePath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
-    } catch {
-      return { total: 0, items: [] };
-    }
-    const items = [];
-    let total = 0;
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      let row;
-      try { row = JSON.parse(lines[i]); } catch { continue; }
-      if (st && String(row.status || '').toLowerCase() !== st) continue;
-      if (proj && !String(row.cwd || '').toLowerCase().includes(proj) && !String(row.workspaceId || '').toLowerCase().includes(proj)) continue;
-      if (q) {
-        const hay = `${row.sessionId || ''} ${row.title || ''} ${row.cwd || ''} ${row.promptPreview || ''}`.toLowerCase();
-        if (!hay.includes(q)) continue;
+      fh = await fs.promises.open(this.tasksArchivePath, 'r');
+      const stat = await fh.stat();
+      const fileId = `${stat.dev}:${stat.ino}:${Math.floor(stat.birthtimeMs || 0)}`;
+      let snapshotSize = stat.size;
+      let startOffset = stat.size;
+
+      if (isPage && cursor) {
+        const decoded = this._decodeArchiveCursor(cursor);
+        if (!decoded) {
+          throw Object.assign(new Error('Invalid archive cursor. Please re-query without cursor.'), {
+            statusCode: 400,
+            code: 'ARCHIVE_CURSOR_INVALID',
+          });
+        }
+        if (decoded.filterHash !== filterHash) {
+          throw Object.assign(new Error('Archive cursor does not match current filter parameters. Please re-query.'), {
+            statusCode: 400,
+            code: 'ARCHIVE_CURSOR_FILTER_MISMATCH',
+          });
+        }
+        if (decoded.fileId !== fileId || stat.size < decoded.snapshotSize || decoded.offset > stat.size) {
+          throw Object.assign(new Error('Archive file was truncated or replaced since cursor was issued. Please re-query.'), {
+            statusCode: 409,
+            code: 'ARCHIVE_CURSOR_STALE',
+          });
+        }
+        snapshotSize = decoded.snapshotSize;
+        startOffset = Math.min(decoded.offset, snapshotSize);
       }
-      total += 1;
-      if (items.length < cap) items.push(row);
+
+      const items = [];
+      let total = 0;
+      let pos = startOffset;
+      let carryBuf = Buffer.alloc(0);
+      let carryEndOffset = startOffset;
+      let nextCursorOffset = 0;
+      let hasMore = false;
+
+      const matchesRow = (row) => {
+        if (st && String(row.status || '').toLowerCase() !== st) return false;
+        if (proj && !String(row.cwd || '').toLowerCase().includes(proj) && !String(row.workspaceId || '').toLowerCase().includes(proj)) return false;
+        if (q) {
+          const hay = `${row.sessionId || ''} ${row.title || ''} ${row.cwd || ''} ${row.promptPreview || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      };
+
+      const processLine = (lineBuf, lineStartOffset) => {
+        if (!lineBuf || lineBuf.length === 0) return false;
+        // Strip trailing CR from CRLF
+        const end = lineBuf[lineBuf.length - 1] === 0x0d ? lineBuf.length - 1 : lineBuf.length;
+        if (end === 0) return false;
+        const text = lineBuf.subarray(0, end).toString('utf8');
+        if (!text.trim()) return false;
+        let row;
+        try {
+          row = JSON.parse(text);
+        } catch {
+          return false;
+        }
+        if (!matchesRow(row)) return false;
+        total += 1;
+        if (isPage) {
+          if (items.length < cap) {
+            items.push(row);
+            nextCursorOffset = lineStartOffset;
+            return false;
+          }
+          // Found cap + 1 matching record -> signal more pages exist
+          hasMore = true;
+          return true;
+        }
+        if (items.length < cap) items.push(row);
+        return false;
+      };
+
+      let stop = false;
+      while (pos > 0 && !stop) {
+        const readLen = Math.min(readBlockSize, pos);
+        const readStart = pos - readLen;
+        const buf = Buffer.allocUnsafe(readLen);
+        const { bytesRead } = await fh.read(buf, 0, readLen, readStart);
+        if (bytesRead <= 0) break;
+        const chunk = bytesRead === readLen ? buf : buf.subarray(0, bytesRead);
+        const combined = carryBuf.length > 0 ? Buffer.concat([chunk, carryBuf]) : chunk;
+        let lineEnd = combined.length;
+        let idx = combined.length - 1;
+        while (idx >= 0) {
+          if (combined[idx] === 0x0a) {
+            const lineBuf = combined.subarray(idx + 1, lineEnd);
+            const lineStartOffset = readStart + idx + 1;
+            if (processLine(lineBuf, lineStartOffset)) {
+              stop = true;
+              break;
+            }
+            lineEnd = idx;
+          }
+          idx -= 1;
+        }
+        if (!stop) {
+          carryBuf = combined.subarray(0, lineEnd);
+          carryEndOffset = readStart + lineEnd;
+          pos = readStart;
+        }
+      }
+
+      if (!stop && pos === 0 && carryBuf.length > 0) {
+        processLine(carryBuf, 0);
+      }
+
+      if (isPage) {
+        return {
+          mode: 'page',
+          items,
+          hasMore,
+          nextCursor: hasMore
+            ? this._encodeArchiveCursor({
+              offset: nextCursorOffset,
+              snapshotSize,
+              fileId,
+              filterHash,
+            })
+            : null,
+          snapshotSize,
+          total: null,
+        };
+      }
+      return { total, items };
+    } catch (err) {
+      if (err?.code === 'ARCHIVE_CURSOR_STALE' || err?.code === 'ARCHIVE_CURSOR_INVALID' || err?.code === 'ARCHIVE_CURSOR_FILTER_MISMATCH') {
+        throw err;
+      }
+      return isPage
+        ? { mode: 'page', items: [], hasMore: false, nextCursor: null, snapshotSize: 0, total: null }
+        : { total: 0, items: [] };
+    } finally {
+      if (fh) {
+        try { await fh.close(); } catch { /* ignore */ }
+      }
     }
-    return { total, items };
+  }
+
+  _readIdempotencyDoc() {
+    const saved = readJsonSafe(this.idempotencyPath, null);
+    if (!saved || typeof saved !== 'object' || !saved.records || typeof saved.records !== 'object') {
+      return { version: 1, records: {} };
+    }
+    return { version: 1, records: saved.records };
+  }
+
+  _pruneIdempotencyDoc(doc, nowMs = Date.now()) {
+    let changed = false;
+    for (const [k, rec] of Object.entries(doc.records)) {
+      if (!rec || typeof rec !== 'object') {
+        delete doc.records[k];
+        changed = true;
+        continue;
+      }
+      const isTerminal = rec.status === 'completed' || rec.status === 'failed';
+      const ts = Date.parse(rec.finishedAt || rec.updatedAt || rec.createdAt || '');
+      if (isTerminal && Number.isFinite(ts) && (nowMs - ts) > IDEMPOTENCY_TTL_MS) {
+        delete doc.records[k];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  _writeIdempotencyDocStrict(doc) {
+    // Throws on persistence failure so keyed dispatch refuses unguarded execution
+    atomicWriteJson(this.idempotencyPath, doc);
+  }
+
+  getIdempotencyRecord(key) {
+    const doc = this._readIdempotencyDoc();
+    return doc.records[key] || null;
+  }
+
+  reserveIdempotencyKey({ key, source = 'default', requestKey, fingerprint }) {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const doc = this._readIdempotencyDoc();
+    this._pruneIdempotencyDoc(doc, nowMs);
+
+    const existing = doc.records[key];
+    if (existing) {
+      if (existing.fingerprint !== fingerprint) {
+        throw Object.assign(
+          new Error(`requestKey "${requestKey}" was already used with different request parameters`),
+          { statusCode: 409, code: 'REQUEST_KEY_CONFLICT' },
+        );
+      }
+      return { reused: true, record: { ...existing } };
+    }
+
+    const record = {
+      key,
+      source: String(source || 'default'),
+      requestKey: String(requestKey),
+      fingerprint: String(fingerprint),
+      status: 'pending',
+      resultStatus: '',
+      sessionId: '',
+      errorCode: '',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      finishedAt: '',
+    };
+    doc.records[key] = record;
+    this._writeIdempotencyDocStrict(doc);
+    return { reused: false, record: { ...record } };
+  }
+
+  updateIdempotencyRecord(key, patch = {}) {
+    if (!key) return null;
+    const doc = this._readIdempotencyDoc();
+    const existing = doc.records[key];
+    if (!existing) return null;
+    const nowIso = new Date().toISOString();
+    const next = {
+      ...existing,
+      ...(patch.status !== undefined ? { status: String(patch.status) } : {}),
+      ...(patch.resultStatus !== undefined ? { resultStatus: String(patch.resultStatus) } : {}),
+      ...(patch.sessionId !== undefined ? { sessionId: String(patch.sessionId || '') } : {}),
+      ...(patch.errorCode !== undefined ? { errorCode: String(patch.errorCode || '') } : {}),
+      updatedAt: nowIso,
+      ...(patch.finishedAt !== undefined ? { finishedAt: String(patch.finishedAt || '') } : {}),
+    };
+    doc.records[key] = next;
+    this._writeIdempotencyDocStrict(doc);
+    return { ...next };
+  }
+
+  reconcileIdempotencyOnStartup(activeSessionIds = new Set()) {
+    const doc = this._readIdempotencyDoc();
+    let changed = this._pruneIdempotencyDoc(doc);
+    const activeSet = activeSessionIds instanceof Set ? activeSessionIds : new Set(activeSessionIds || []);
+    const nowIso = new Date().toISOString();
+    let markedUnknown = 0;
+
+    for (const [k, rec] of Object.entries(doc.records)) {
+      if (rec?.status === 'pending') {
+        if (rec.sessionId && activeSet.has(rec.sessionId)) {
+          doc.records[k] = { ...rec, status: 'running', updatedAt: nowIso };
+        } else {
+          doc.records[k] = {
+            ...rec,
+            status: 'unknown',
+            resultStatus: 'unknown',
+            errorCode: 'RESTART_UNCONFIRMED',
+            updatedAt: nowIso,
+          };
+          markedUnknown += 1;
+        }
+        changed = true;
+      } else if (rec?.status === 'running' && rec.sessionId && !activeSet.has(rec.sessionId)) {
+        const knownTask = this.getTask(rec.sessionId);
+        if (knownTask) {
+          const st = String(knownTask.status || '').toLowerCase();
+          if (['idle', 'done', 'succeeded', 'completed'].includes(st)) {
+            doc.records[k] = { ...rec, status: 'completed', resultStatus: st, finishedAt: knownTask.updatedAt || nowIso, updatedAt: nowIso };
+            changed = true;
+          } else if (['error', 'failed', 'cancelled', 'canceled', 'budget-tripped'].includes(st)) {
+            doc.records[k] = { ...rec, status: 'failed', resultStatus: st, finishedAt: knownTask.updatedAt || nowIso, updatedAt: nowIso };
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      try {
+        atomicWriteJson(this.idempotencyPath, doc);
+      } catch { /* ignore best-effort startup reconcile error */ }
+    }
+    return { markedUnknown };
+  }
+
+  loadBatchesSnapshot() {
+    const saved = readJsonSafe(this.batchesPath, null);
+    return Array.isArray(saved?.items) ? saved.items : [];
+  }
+
+  saveBatchesSnapshot(items = []) {
+    try {
+      const list = Array.isArray(items) ? items.slice(-MAX_BATCH_RECORDS) : [];
+      atomicWriteJson(this.batchesPath, {
+        updatedAt: new Date().toISOString(),
+        items: list,
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   loadModelHealthSnapshot() {

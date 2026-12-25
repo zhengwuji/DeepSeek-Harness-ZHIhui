@@ -3,14 +3,14 @@ name: dsh-commander
 description: 指挥本机 DSH Desktop 使用用户预选模型完成产品开发/代码改造任务，并由 Antigravity 执行独立审核、远程审批、真实实测、打回返工、兜底完善与最终交付。当用户要求让 DSH 干活、指挥 DSH 开发/制作产品、检查 DSH 状态、模型健康或项目 Profile 时使用本技能。
 ---
 
-# DSH Commander 协同指挥技能 (v8)
+# DSH Commander 协同指挥技能 (v10)
 
-## 核心 MCP 工具清单（31 个）
+## 核心 MCP 工具清单（34 个）
 - **状态与资源**：`dsh_status`、`dsh_get_stats`、`dsh_list_models`、`dsh_list_workspaces`、`dsh_model_health`、`dsh_manage_profiles`
-- **派单与并发**：`dsh_dispatch_task`、`dsh_dispatch_batch`（支持 `isolateWorktree: true` 与 `id`/`dependsOn` DAG 依赖编排）、`dsh_wait_session`、`dsh_followup_task`、`dsh_nudge_session`、`dsh_respond_input`（远程审批/回复）
+- **派单与并发**：`dsh_dispatch_task`（支持 `requestKey` 幂等重试复用）、`dsh_preview_dispatch`（只读预览最终配置与来源）、`dsh_dispatch_batch`（支持 `isolateWorktree`、`requireIsolation` 严格隔离、`async` 异步启动与 `id`/`dependsOn` DAG 编排，前置未完成/等待审批暂停下游）、`dsh_get_batch`、`dsh_cancel_batch`、`dsh_wait_session`、`dsh_followup_task`、`dsh_nudge_session`、`dsh_respond_input`（远程审批/回复）
 - **审核、验收与回滚**：`dsh_get_session`、`dsh_get_changes`、`dsh_get_diff`（Unified Diff 补丁直出）、`dsh_verify_task`、`dsh_rollback_task`（支持 `files[]` 单文件回滚）
 - **协作、队列与模板**：`dsh_get_logs`、`dsh_merge_worktree`、`dsh_manage_templates`、`dsh_queue_control`、`dsh_recovery`、`dsh_export_report`
-- **归档、通知与沉淀**：`dsh_search_archive`、`dsh_test_webhook`、`dsh_promote_task`
+- **归档、通知与沉淀**：`dsh_search_archive`（支持 `mode="page"` + `cursor` 分块翻页）、`dsh_test_webhook`、`dsh_promote_task`
 - **模型、清理与控制**：`dsh_switch_model`、`dsh_cancel_session`、`dsh_delete_session`、`dsh_cleanup_checkpoints`、`dsh_cleanup_worktree`
 
 ## 标准执行步骤

@@ -46,7 +46,7 @@ describe('v2 circuit-breaker persistence', () => {
 });
 
 describe('v2 store cold archive & model health snapshot & config defaults', () => {
-  it('archives evicted tasks beyond MAX_TASKS into tasks-archive.jsonl and supports search', () => {
+  it('archives evicted tasks beyond MAX_TASKS into tasks-archive.jsonl and supports search', async () => {
     const dir = tmpDir();
     try {
       const store = new CommanderStore(dir);
@@ -63,10 +63,10 @@ describe('v2 store cold archive & model health snapshot & config defaults', () =
       assert.equal(store.tasks.length, 50);
       const stats = store.getArchiveStats();
       assert.equal(stats.count, 5);
-      const found = store.searchArchivedTasks({ query: 'SpecialArchiveNeedle', status: 'error' });
+      const found = await store.searchArchivedTasks({ query: 'SpecialArchiveNeedle', status: 'error' });
       assert.equal(found.total, 1);
       assert.equal(found.items[0].sessionId, 's_2');
-      const byProj = store.searchArchivedTasks({ project: 'alpha' });
+      const byProj = await store.searchArchivedTasks({ project: 'alpha' });
       assert.equal(byProj.total, 1);
 
       // Model health snapshot round-trip
