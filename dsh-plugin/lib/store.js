@@ -10,7 +10,7 @@ export const ARCHIVE_CHUNK_BYTES = 64 * 1024;
 export const MAX_BATCH_RECORDS = 100;
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '13.0.0';
+export const PLUGIN_VERSION = '14.0.0';
 export const BRIDGE_PROTOCOL_VERSION = 2;
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;

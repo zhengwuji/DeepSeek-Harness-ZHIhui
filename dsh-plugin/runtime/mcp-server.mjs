@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio server for DSH Commander (v13).
+ * Zero-dependency MCP stdio server for DSH Commander (v14).
  * Connects to the local DSH Desktop `dsh-commander` plugin bridge
  * via `%APPDATA%/dsh-desktop/harness/dsh-commander/bridge.json`.
  */
@@ -11,7 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SERVER_NAME = 'dsh-commander';
-const SERVER_VERSION = '13.0.0';
+const SERVER_VERSION = '14.0.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const __selfPath = fileURLToPath(import.meta.url);
 const SERVER_SHA256 = (() => {

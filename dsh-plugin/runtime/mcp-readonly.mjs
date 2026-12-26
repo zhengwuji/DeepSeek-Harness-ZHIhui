@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Dedicated READ-ONLY stdio MCP server for DSH Commander (v13).
+ * Dedicated READ-ONLY stdio MCP server for DSH Commander (v14).
  *
  * Security isolation guarantees:
  * 1. NEVER reads the full-privilege `bridge.json` file.
@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const SERVER_NAME = 'dsh-commander-readonly';
-const SERVER_VERSION = '13.0.0';
+const SERVER_VERSION = '14.0.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
 const MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 
