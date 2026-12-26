@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { detectExternalClients, installExternalClientMcp } from './client-installer.js';
-import { DEFAULT_PORT, PLUGIN_ID, PLUGIN_VERSION } from './store.js';
+import { detectExternalClients, installExternalClientMcp, verifyMcpStdio } from './client-installer.js';
+import { BRIDGE_PROTOCOL_VERSION, DEFAULT_PORT, PLUGIN_ID, PLUGIN_VERSION, resolveMcpServerPath } from './store.js';
 
 const BODY_READ_TIMEOUT_MS = 15_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -104,8 +104,45 @@ export class CommanderBridgeServer {
     this._stopped = false;
     this.activeSseResponses = new Set();
     this.requestTimestamps = [];
+    this.seenCallers = new Map(); // callerId -> { caller, mcpVersion, mcpHash, stale, lastSeenAt }
     this.rateLimitWindowMs = RATE_LIMIT_WINDOW_MS;
     this.rateLimitMax = RATE_LIMIT_MAX_REQUESTS;
+  }
+
+  _recordCaller(req) {
+    const caller = String(req.headers['x-dsh-caller'] || '').trim().slice(0, 64);
+    const mcpVersion = String(req.headers['x-dsh-mcp-version'] || '').trim().slice(0, 32);
+    const mcpHash = String(req.headers['x-dsh-mcp-hash'] || '').trim().slice(0, 32);
+    if (!caller && !mcpVersion && !mcpHash) return;
+    const key = caller || 'unknown';
+    const expectedHash = this.store.expectedMcpHash || '';
+    const stale = Boolean(
+      (mcpVersion && mcpVersion !== PLUGIN_VERSION)
+      || (expectedHash && mcpHash && mcpHash !== expectedHash),
+    );
+    this.seenCallers.set(key, {
+      caller: key,
+      mcpVersion,
+      mcpHash,
+      stale,
+      lastSeenAt: new Date().toISOString(),
+    });
+  }
+
+  _getStaleCallers() {
+    return [...this.seenCallers.values()].filter((c) => c.stale);
+  }
+
+  _resolveAuthScope(authHeader) {
+    if (isTokenValid(this.store.token, authHeader)) return 'commander';
+    if (
+      this.store.config.readonlyEnabled
+      && this.store.readonlyToken
+      && isTokenValid(this.store.readonlyToken, authHeader)
+    ) {
+      return 'readonly';
+    }
+    return '';
   }
 
   _checkRateLimit() {
@@ -299,15 +336,39 @@ export class CommanderBridgeServer {
         res.writeHead(204, {
           ...corsHeaders,
           'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-          'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+          'Access-Control-Allow-Headers': 'Authorization, Content-Type, x-dsh-caller, x-dsh-mcp-version, x-dsh-mcp-hash',
           'Access-Control-Max-Age': '600',
         });
         res.end();
         return;
       }
 
-      if (!isTokenValid(this.store.token, req.headers.authorization)) {
+      // Enforce Origin restriction on non-OPTIONS requests too (blocks browser CSRF from foreign origins)
+      if (req.headers.origin && !allowedOrigin) {
+        return sendJson(res, 403, { ok: false, error: 'Forbidden: origin not allowed' });
+      }
+
+      const authScope = this._resolveAuthScope(req.headers.authorization);
+      if (!authScope) {
         return sendJson(res, 401, { ok: false, error: 'Unauthorized: missing or invalid Bearer token' }, corsHeaders);
+      }
+
+      this._recordCaller(req);
+
+      // Strict server-side route allowlist for `readonly` scope (cannot dispatch/approve/rollback/config)
+      if (authScope === 'readonly') {
+        const isAllowedReadonly = (
+          (method === 'GET' && pathname === '/v1/health')
+          || (method === 'GET' && pathname === '/v1/readonly/tasks')
+          || (method === 'GET' && /^\/v1\/readonly\/task\/[^/]+$/.test(pathname))
+        );
+        if (!isAllowedReadonly) {
+          return sendJson(res, 403, {
+            ok: false,
+            code: 'SCOPE_FORBIDDEN',
+            error: 'Read-only credential is not permitted to access this endpoint',
+          }, corsHeaders);
+        }
       }
 
       if (pathname !== '/v1/stream' && pathname !== '/v1/health') {
@@ -328,12 +389,34 @@ export class CommanderBridgeServer {
       }
 
       if (method === 'GET' && pathname === '/v1/health') {
+        if (authScope === 'readonly') {
+          const roTasks = await this.adapter.listReadonlyTasks();
+          return sendJson(res, 200, {
+            ok: true,
+            scope: 'readonly',
+            plugin: PLUGIN_ID,
+            version: PLUGIN_VERSION,
+            bridgeProtocolVersion: BRIDGE_PROTOCOL_VERSION,
+            authorizedProjectsCount: (this.store.config.readonlyAllowedProjects || []).length,
+            visibleTasksCount: roTasks.length,
+          }, corsHeaders);
+        }
         const tasks = await this.adapter.listTasksWithLiveStatus();
         const includeTasks = url.searchParams.get('includeTasks') === '1';
         return sendJson(res, 200, {
           ok: true,
+          scope: 'commander',
           plugin: PLUGIN_ID,
           version: PLUGIN_VERSION,
+          bridgeProtocolVersion: BRIDGE_PROTOCOL_VERSION,
+          expectedMcpHash: this.store.expectedMcpHash || '',
+          expectedReadonlyMcpHash: this.store.expectedReadonlyMcpHash || '',
+          staleCallers: this._getStaleCallers(),
+          readonly: {
+            enabled: Boolean(this.store.config.readonlyEnabled),
+            tokenActive: Boolean(this.store.config.readonlyEnabled && this.store.readonlyToken),
+            allowedProjectsCount: (this.store.config.readonlyAllowedProjects || []).length,
+          },
           port: this.port,
           pid: process.pid,
           enabled: this.store.config.enabled,
@@ -706,12 +789,79 @@ export class CommanderBridgeServer {
         }
       }
 
+      if (method === 'GET' && pathname === '/v1/readonly/tasks') {
+        const items = await this.adapter.listReadonlyTasks();
+        return sendJson(res, 200, { ok: true, scope: 'readonly', count: items.length, tasks: items }, corsHeaders);
+      }
+
+      const roTaskMatch = pathname.match(/^\/v1\/readonly\/task\/([^/]+)$/);
+      if (method === 'GET' && roTaskMatch) {
+        const sid = decodeURIComponent(roTaskMatch[1]);
+        const task = await this.adapter.getReadonlyTask(sid);
+        return sendJson(res, 200, { ok: true, scope: 'readonly', task }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/readonly/config') {
+        const body = await readJsonBody(req);
+        const patch = {};
+        if (typeof body?.enabled === 'boolean') patch.readonlyEnabled = body.enabled;
+        if (Array.isArray(body?.allowedProjects)) patch.readonlyAllowedProjects = body.allowedProjects;
+        const cfg = this.store.saveConfig(patch);
+        if (cfg.readonlyEnabled) {
+          this.store.writeReadonlyBridgeInfo(this.port ?? cfg.port);
+        } else {
+          this.store.revokeReadonlyToken();
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          enabled: cfg.readonlyEnabled,
+          tokenActive: Boolean(cfg.readonlyEnabled && this.store.readonlyToken),
+          allowedProjects: cfg.readonlyAllowedProjects,
+        }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/readonly/rotate') {
+        const resRot = this.store.rotateReadonlyToken(this.port);
+        return sendJson(res, 200, { ok: true, ...resRot }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/readonly/revoke') {
+        const resRev = this.store.revokeReadonlyToken();
+        this.store.saveConfig({ readonlyEnabled: false });
+        return sendJson(res, 200, { ok: true, ...resRev, enabled: false }, corsHeaders);
+      }
+
+      if (method === 'GET' && pathname === '/v1/doctor') {
+        const mcpPath = resolveMcpServerPath(this.store.stateDir);
+        const clients = detectExternalClients(undefined, mcpPath);
+        const runProbe = url.searchParams.get('probe') === '1';
+        const stdioProbe = runProbe ? await verifyMcpStdio(mcpPath) : null;
+        return sendJson(res, 200, {
+          ok: true,
+          version: PLUGIN_VERSION,
+          bridgeProtocolVersion: BRIDGE_PROTOCOL_VERSION,
+          mcpServerPath: mcpPath,
+          expectedMcpHash: this.store.expectedMcpHash || '',
+          expectedReadonlyMcpHash: this.store.expectedReadonlyMcpHash || '',
+          staleCallers: this._getStaleCallers(),
+          seenCallers: [...this.seenCallers.values()],
+          stdioProbe,
+          readonly: {
+            enabled: Boolean(this.store.config.readonlyEnabled),
+            tokenActive: Boolean(this.store.config.readonlyEnabled && this.store.readonlyToken),
+            allowedProjectsCount: (this.store.config.readonlyAllowedProjects || []).length,
+          },
+          clients,
+        }, corsHeaders);
+      }
+
       if (method === 'POST' && pathname === '/v1/followup') {
         const body = await readJsonBody(req);
         if (!body.sessionId) {
           return sendJson(res, 400, { ok: false, error: 'sessionId is required for followup' });
         }
-        const result = await this.adapter.dispatchTask(body, reqAbort.signal);
+        const clientSource = String(req.headers['x-dsh-caller'] || body?.clientSource || 'bridge').trim();
+        const result = await this.adapter.dispatchTask(body, reqAbort.signal, { clientSource });
         return sendJson(res, 200, { ok: true, ...result });
       }
 
@@ -725,7 +875,7 @@ export class CommanderBridgeServer {
         });
       }
 
-      const sessionMatch = pathname.match(/^\/v1\/session\/([^/]+)\/(status|wait|messages|cancel|changes|diff|rollback|switch-model|nudge|verify|delete|respond|logs|stream)$/);
+      const sessionMatch = pathname.match(/^\/v1\/session\/([^/]+)\/(status|wait|messages|cancel|changes|diff|rollback|switch-model|nudge|verify|delete|respond|logs|stream|handoff)$/);
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2];
@@ -789,8 +939,16 @@ export class CommanderBridgeServer {
 
         if (method === 'POST' && action === 'respond') {
           const body = await readJsonBody(req);
-          const result = await this.adapter.respondInput(sessionId, body);
+          const caller = String(req.headers['x-dsh-caller'] || body?.caller || 'bridge').trim();
+          const result = await this.adapter.respondInput(sessionId, { ...body, caller });
           return sendJson(res, 200, { ok: true, ...result });
+        }
+
+        if (method === 'POST' && action === 'handoff') {
+          const body = await readJsonBody(req);
+          const fromClient = String(body?.fromClient || req.headers['x-dsh-caller'] || '').trim();
+          const result = this.adapter.handoffTask(sessionId, { ...body, fromClient });
+          return sendJson(res, 200, { ...result }, corsHeaders);
         }
 
         if (method === 'POST' && action === 'switch-model') {

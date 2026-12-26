@@ -1,16 +1,27 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio server for DSH Commander (v10).
+ * Zero-dependency MCP stdio server for DSH Commander (v11).
  * Connects to the local DSH Desktop `dsh-commander` plugin bridge
  * via `%APPDATA%/dsh-desktop/harness/dsh-commander/bridge.json`.
  */
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SERVER_NAME = 'dsh-commander';
-const SERVER_VERSION = '10.0.0';
+const SERVER_VERSION = '11.0.0';
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05';
+const __selfPath = fileURLToPath(import.meta.url);
+const SERVER_SHA256 = (() => {
+  try {
+    return createHash('sha256').update(fs.readFileSync(__selfPath)).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+})();
+const CALLER_ID = String(process.env.DSH_COMMANDER_CALLER || '').trim();
 
 const FALLBACK_WORKFLOW_PROMPT = [
   '【DSH 指挥中心协同工作流（所有接入本插件的 AI 必须遵守）】',
@@ -63,6 +74,9 @@ async function callBridge(method, endpoint, body = undefined, timeoutMs = 310000
       method,
       headers: {
         Authorization: `Bearer ${bridge.token}`,
+        ...(CALLER_ID ? { 'x-dsh-caller': CALLER_ID } : {}),
+        'x-dsh-mcp-version': SERVER_VERSION,
+        ...(SERVER_SHA256 ? { 'x-dsh-mcp-hash': SERVER_SHA256 } : {}),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -588,6 +602,8 @@ const TOOLS = [
         images: { type: 'array', items: { type: 'string' }, description: '可选：补充问题截图路径数组。' },
         verifyCommand: { type: 'string', description: '可选：更新本轮验收命令。' },
         role: { type: 'string', enum: ['coding', 'vision', 'reasoning'], description: '可选：指定本轮角色模型。' },
+        requestKey: { type: 'string', description: '可选：幂等请求键，防止网络重试导致重复跟进。' },
+        forceTakeover: { type: 'boolean', description: '可选：任务已移交其他端时，传 true 强制接管写入。' },
         resetBudget: { type: 'boolean', description: '可选：若会话此前触发预算熔断，传 true 追加 3 轮宽限继续执行。' },
         wait: { type: 'boolean', description: '是否等待本轮完成，默认 true。' },
         timeoutSec: { type: 'number', description: '最长等待秒数（5-300，默认 180）。' },
@@ -791,6 +807,35 @@ const TOOLS = [
         name: { type: 'string', description: '可选：模板或 Profile 名称。' },
       },
       required: ['sessionId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_handoff_session',
+    description: '显式将指定任务的所有权移交给另一客户端（如 antigravity ↔ codex），原端退为只读观察者，并返回包含进度、改动、验收与下一步建议的结构化交接包。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: '要移交的任务会话 ID。' },
+        toClient: { type: 'string', description: '接收所有权的目标客户端 ID（如 codex / antigravity）。' },
+        fromClient: { type: 'string', description: '可选：发起移交的当前客户端 ID。' },
+        expectedOwner: { type: 'string', description: '可选：乐观锁校验当前 ownerClient，防止并发错交。' },
+        reason: { type: 'string', description: '移交原因。' },
+        note: { type: 'string', description: '补充给接收方的上下文说明。' },
+        force: { type: 'boolean', description: '为 true 时强制移交，跳过 expectedOwner 校验。' },
+      },
+      required: ['sessionId', 'toClient'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_doctor',
+    description: '执行指挥中心诊断：返回桥接协议版本、权威 MCP 哈希、升级后未重启的旧调用方警告、各客户端 4 级接入状态与只读隧道隔离状态。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        probe: { type: 'boolean', description: '是否同时启动权威 MCP 脚本实测 initialize + tools/list。' },
+      },
       additionalProperties: false,
     },
   },
@@ -1046,6 +1091,8 @@ async function executeTool(name, args = {}, ctx = {}) {
         const res = attachNextStepReminder(await callBridge('POST', '/v1/followup', {
           sessionId: args.sessionId, prompt: args.prompt, images: args.images,
           verifyCommand: args.verifyCommand, role: args.role, resetBudget: Boolean(args.resetBudget),
+          ...(args.requestKey ? { requestKey: String(args.requestKey) } : {}),
+          ...(args.forceTakeover === true ? { forceTakeover: true } : {}),
           wait, timeoutMs: timeoutSec * 1000,
         }, (timeoutSec + 90) * 1000, signal));
         if (progressToken !== undefined && progressToken !== null) {
@@ -1176,6 +1223,22 @@ async function executeTool(name, args = {}, ctx = {}) {
         ...(args.id ? { id: args.id } : {}),
         ...(args.name ? { name: args.name } : {}),
       }, 15000, signal);
+    }
+
+    case 'dsh_handoff_session': {
+      return await callBridge('POST', `/v1/session/${encodeURIComponent(args.sessionId)}/handoff`, {
+        toClient: args.toClient,
+        ...(args.fromClient ? { fromClient: args.fromClient } : {}),
+        ...(args.expectedOwner ? { expectedOwner: args.expectedOwner } : {}),
+        ...(args.reason ? { reason: args.reason } : {}),
+        ...(args.note ? { note: args.note } : {}),
+        ...(args.force === true ? { force: true } : {}),
+      }, 15000, signal);
+    }
+
+    case 'dsh_doctor': {
+      const qs = args.probe ? '?probe=1' : '';
+      return await callBridge('GET', `/v1/doctor${qs}`, undefined, 20000, signal);
     }
 
     default:

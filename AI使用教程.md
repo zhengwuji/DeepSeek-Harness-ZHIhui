@@ -1,4 +1,4 @@
-# DSH Commander (`dsh-commander` v10) — AI 协同使用教程
+# DSH Commander (`dsh-commander` v11) — AI 协同使用教程
 
 > 本文档面向接入本项目的 **外部 AI 助手 / Agent**（如 Antigravity、Claude Code、Codex、Cursor、Windsurf 或自研 Agent），帮助你快速接入并通过本机安全桥接指挥 **DSH Desktop** 完成开发、验收、审批、审核与交付闭环。
 
@@ -10,7 +10,8 @@
    - DSH Desktop 内运行的插件 `dsh-commander` 会启动一个仅监听本机回环地址的鉴权 HTTP/SSE 桥接服务（默认 `http://127.0.0.1:19731`，若端口被占用则自动回退到可用端口），并将端口与随机 Bearer Token 写入桥接文件：
      - Windows 默认路径：`%APPDATA%\dsh-desktop\harness\dsh-commander\bridge.json`
      - 可通过环境变量 `DSH_COMMANDER_BRIDGE_FILE` 覆盖该路径。
-   - 外部 AI 客户端通过零依赖 MCP stdio 服务 [`antigravity-plugin/server/mcp-server.mjs`](antigravity-plugin/server/mcp-server.mjs) 连接该桥接，共暴露 **34 个 MCP 工具** 与 **1 个 Prompt（`dsh_commander_workflow`）**；也支持直接读取 `bridge.json` 调用 `/v1/*` HTTP/SSE 接口。
+   - 外部 AI 客户端通过零依赖 MCP stdio 服务（DSH 随升级释放的权威入口 `%APPDATA%\dsh-desktop\harness\dsh-commander\runtime\mcp-server.mjs`，兼容旧版 [`antigravity-plugin/server/mcp-server.mjs`](antigravity-plugin/server/mcp-server.mjs)）连接该桥接，共暴露 **36 个 MCP 工具** 与 **1 个 Prompt（`dsh_commander_workflow`）**；也支持直接读取 `bridge.json` 调用 `/v1/*` HTTP/SSE 接口。
+   - **ChatGPT 只读隔离入口**：`runtime\mcp-readonly.mjs` 仅暴露 **3 个脱敏只读工具**，仅读取独立的 `readonly-bridge.json`（默认关闭，需显式配置允许项目），与全权 `bridge.json` 严格隔离。
 
 2. **前提检查**：
    - 确保本机 **DSH Desktop** 已启动且 `dsh-commander` 插件处于启用状态。
@@ -35,24 +36,30 @@
 ### 方式 A：通过 MCP 客户端接入（推荐）
 
 - **Antigravity**：安装后自动通过 [`antigravity-plugin/mcp_config.json`](antigravity-plugin/mcp_config.json) 加载。
-- **Claude Code / Cursor / Windsurf / Codex**：可在 DSH Desktop 左侧栏「指挥中心 → 项目与高级」Tab 一键写入配置，或手动写入：
-  - **JSON 配置（Claude Code `~/.claude.json`、Cursor `~/.cursor/mcp.json`、Windsurf `~/.codeium/windsurf/mcp_config.json`）**：
+- **Claude Code / Cursor / Windsurf / Codex / VS Code Cline / Roo Code / OpenCode**：可在 DSH Desktop 左侧栏「指挥中心 → 项目与高级」Tab 一键写入配置（缺入口默认拒绝写入，并自动写入 `DSH_COMMANDER_CALLER` 区分调用端），也可用 `node scripts/doctor.mjs` 检查 4 级连通状态：
+  - **JSON 配置（Claude Code `~/.claude.json`、Cursor `~/.cursor/mcp.json`、Windsurf `~/.codeium/windsurf/mcp_config.json`、VS Code Cline/Roo Code `globalStorage/.../settings/*.json`）**：
     ```json
     {
       "mcpServers": {
         "dsh-commander": {
           "command": "node",
-          "args": ["C:/Users/<用户名>/.gemini/config/plugins/dsh-commander/server/mcp-server.mjs"]
+          "args": ["C:/Users/<用户名>/AppData/Roaming/dsh-desktop/harness/dsh-commander/runtime/mcp-server.mjs"],
+          "env": { "DSH_COMMANDER_CALLER": "claude-code" }
         }
       }
     }
     ```
+  - **OpenCode 配置（`~/.config/opencode/opencode.json`）**：写入 `mcp.dsh-commander`（`type: "local"`，`command: ["node", "..."]`，`environment.DSH_COMMANDER_CALLER: "opencode"`）。
   - **TOML 配置（Codex `~/.codex/config.toml`）**：
     ```toml
     [mcp_servers.dsh-commander]
     command = "node"
-    args = ["C:/Users/<用户名>/.gemini/config/plugins/dsh-commander/server/mcp-server.mjs"]
+    args = ["C:/Users/<用户名>/AppData/Roaming/dsh-desktop/harness/dsh-commander/runtime/mcp-server.mjs"]
+
+    [mcp_servers.dsh-commander.env]
+    DSH_COMMANDER_CALLER = "codex"
     ```
+- **ChatGPT（单独说明 · 默认关闭）**：ChatGPT 不读取本机 `~/.codex/config.toml` 或全权 `bridge.json`。如需接入，须使用 OpenAI 官方 **Secure MCP Tunnel**（`tunnel-client --mcp-command`，同一 `tunnel_id` 在 `stdio` 模式下严格限制单实例），仅挂载只读入口 `mcp-readonly.mjs` 并使用 `scripts/tunnel-readonly.mjs` 启动（可先运行 `node scripts/tunnel-readonly.mjs --dry-run` 预检）。启用前请核实账号/工作区权限，且脱敏摘要会经出站 HTTPS 发往 OpenAI。
 
 ### 方式 B：无 MCP 环境直接调用本机 HTTP / SSE 桥接
 
@@ -98,7 +105,7 @@
 
 ---
 
-## 五、34 个 MCP 工具速查表
+## 五、36 个 MCP 工具速查表
 
 ### 1. 状态、模型与配置管理（6 个）
 | 工具名 | 用途 | 关键参数 |
@@ -157,6 +164,8 @@
 | `dsh_search_archive` | 检索冷归档历史任务（支持 `mode="page"` 尾部按块游标翻页） | `query`, `status`, `project`, `limit`, `mode`, `cursor` |
 | `dsh_test_webhook` | 测试通用/飞书/钉钉/企业微信/Telegram 远程 Webhook 推送 | `webhookType`, `webhookUrl`, `webhookSecret`, `webhookTelegramChatId` |
 | `dsh_promote_task` | 一键将任务沉淀为模板、全局 Profile 或 `.dsh-commander.json` | **必填** `sessionId`；可选 `target`（`template`/`profile`/`repo-file`）, `id`, `name` |
+| `dsh_handoff_session` | 显式移交任务所有权（原端退为只读观察者）并返回结构化交接包 | **必填** `sessionId`, `toClient`；可选 `fromClient`, `expectedOwner`, `reason`, `note`, `force` |
+| `dsh_doctor` | 诊断桥接协议版本、权威 MCP 哈希、旧进程告警与各客户端 4 级状态 | 可选 `probe`（实测 `initialize` + `tools/list`） |
 
 > `dsh_dispatch_batch` 现已支持 `id` + `dependsOn` DAG 依赖编排（自动拓扑校验、防环、依赖传递与失败跳过）；`dsh_dispatch_task` 支持 `fastVerifyCommand`/`fullVerifyCommand` 分层验收与 `blockedPathGlobs`/`maxChangedFiles`/`safetyMode` 变更安全护栏。
 

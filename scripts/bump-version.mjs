@@ -110,6 +110,18 @@ function main() {
       { label: 'header comment', match: /(DSH Commander \()v\d+(\)\.)/, replace: `$1${vStr}$2` },
       { label: 'SERVER_VERSION', match: /const SERVER_VERSION = '[^']+';/, replace: `const SERVER_VERSION = '${semver}';` },
     ]],
+    ['antigravity-plugin/server/mcp-readonly.mjs', [
+      { label: 'header comment', match: /(DSH Commander \()v\d+(\)\.)/, replace: `$1${vStr}$2` },
+      { label: 'SERVER_VERSION', match: /const SERVER_VERSION = '[^']+';/, replace: `const SERVER_VERSION = '${semver}';` },
+    ]],
+    ['dsh-plugin/runtime/mcp-server.mjs', [
+      { label: 'header comment', match: /(DSH Commander \()v\d+(\)\.)/, replace: `$1${vStr}$2` },
+      { label: 'SERVER_VERSION', match: /const SERVER_VERSION = '[^']+';/, replace: `const SERVER_VERSION = '${semver}';` },
+    ]],
+    ['dsh-plugin/runtime/mcp-readonly.mjs', [
+      { label: 'header comment', match: /(DSH Commander \()v\d+(\)\.)/, replace: `$1${vStr}$2` },
+      { label: 'SERVER_VERSION', match: /const SERVER_VERSION = '[^']+';/, replace: `const SERVER_VERSION = '${semver}';` },
+    ]],
     ['dsh-plugin/lib/client.js', [
       { label: 'header comment', match: /(^\s*\*\s*DSH Commander )v\d+( 浏览器端 UI)/m, replace: `$1${vStr}$2` },
       { label: 'loading text', match: /('正在加载 DSH 指挥中心 )v\d+(\.\.\.')/, replace: `$1${vStr}$2` },
@@ -135,6 +147,14 @@ function main() {
   if (opts.check) {
     for (const [rel, rules] of fileRules) {
       applyReplacements(rel, rules, { check: true, errors });
+    }
+    // Verify canonical runtime MCP copies are byte-identical (zero drift guarantee)
+    for (const f of ['mcp-server.mjs', 'mcp-readonly.mjs']) {
+      const a = path.join(repoRoot, 'antigravity-plugin', 'server', f);
+      const b = path.join(repoRoot, 'dsh-plugin', 'runtime', f);
+      if (!fs.existsSync(a) || !fs.existsSync(b) || !fs.readFileSync(a).equals(fs.readFileSync(b))) {
+        errors.push(`[runtime drift] antigravity-plugin/server/${f} and dsh-plugin/runtime/${f} are not identical`);
+      }
     }
     if (toolCount > 0) {
       const tutorial = readText('AI使用教程.md');

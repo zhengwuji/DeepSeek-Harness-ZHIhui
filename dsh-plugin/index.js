@@ -1,7 +1,11 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CommanderBridgeServer } from './lib/bridge-server.js';
 import { DshAdapter, hasDoneMarker } from './lib/dsh-adapter.js';
 import { registerPanelRoutes } from './lib/panel-routes.js';
 import { CommanderStore, PLUGIN_ID } from './lib/store.js';
+
+const __pluginDir = path.dirname(fileURLToPath(import.meta.url));
 
 export { hasDoneMarker };
 
@@ -60,6 +64,14 @@ function extractToolAndUsage(event) {
 export function apply(ctx) {
   const logger = ctx.logger || console;
   const store = new CommanderStore();
+  try {
+    const manifest = store.stageRuntimeFiles(path.join(__pluginDir, 'runtime'));
+    if (manifest) {
+      logger?.info?.(`[dsh-commander] staged authoritative runtime MCP v${manifest.version} (hash=${manifest.mcpHash})`);
+    }
+  } catch (err) {
+    logger?.warn?.(`[dsh-commander] failed to stage runtime MCP files: ${String(err)}`);
+  }
   const adapter = new DshAdapter(ctx, store, logger);
   const bridge = new CommanderBridgeServer(adapter, store, logger);
 

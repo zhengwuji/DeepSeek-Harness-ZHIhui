@@ -10,7 +10,8 @@ export const ARCHIVE_CHUNK_BYTES = 64 * 1024;
 export const MAX_BATCH_RECORDS = 100;
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '10.0.0';
+export const PLUGIN_VERSION = '11.0.0';
+export const BRIDGE_PROTOCOL_VERSION = 2;
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
 export const MAX_FALLBACK_MODELS = 3;
@@ -106,8 +107,24 @@ export function resolveStateDir() {
   return path.join(appData, 'dsh-desktop', 'harness', 'dsh-commander');
 }
 
-export function resolveMcpServerPath() {
+export function resolveLegacyMcpServerPath() {
   return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'dsh-commander', 'server', 'mcp-server.mjs');
+}
+
+export function resolveMcpServerPath(stateDir = resolveStateDir()) {
+  const staged = path.join(stateDir, 'runtime', 'mcp-server.mjs');
+  if (fs.existsSync(staged)) return staged;
+  const legacy = resolveLegacyMcpServerPath();
+  if (fs.existsSync(legacy)) return legacy;
+  return staged;
+}
+
+export function resolveReadonlyMcpServerPath(stateDir = resolveStateDir()) {
+  return path.join(stateDir, 'runtime', 'mcp-readonly.mjs');
+}
+
+export function resolveReadonlyBridgeFile(stateDir = resolveStateDir()) {
+  return path.join(stateDir, 'readonly-bridge.json');
 }
 
 function sanitizeModelEntry(m) {
@@ -330,6 +347,9 @@ export function defaultConfig() {
     webhookTelegramChatId: '',
     webhookEvents: [...DEFAULT_WEBHOOK_EVENTS],
     stallThresholdSec: 180,
+    approvalTimeoutSec: 600,
+    readonlyEnabled: false,
+    readonlyAllowedProjects: [],
     port: DEFAULT_PORT,
     commanderWorkflowPrompt: DEFAULT_COMMANDER_WORKFLOW_PROMPT,
     workerDeliveryPrompt: DEFAULT_WORKER_DELIVERY_PROMPT,
@@ -399,6 +419,9 @@ export class CommanderStore {
     this.stateDir = stateDir;
     this.configPath = path.join(stateDir, 'config.json');
     this.bridgePath = path.join(stateDir, 'bridge.json');
+    this.readonlyBridgePath = path.join(stateDir, 'readonly-bridge.json');
+    this.runtimeDir = path.join(stateDir, 'runtime');
+    this.runtimeManifestPath = path.join(this.runtimeDir, 'runtime-manifest.json');
     this.tasksPath = path.join(stateDir, 'tasks.json');
     this.tasksArchivePath = path.join(stateDir, 'tasks-archive.jsonl');
     this.modelHealthPath = path.join(stateDir, 'model-health.json');
@@ -414,6 +437,9 @@ export class CommanderStore {
     this.metrics = this.loadMetrics();
     this.templates = this._loadCustomTemplates();
     this.token = randomBytes(24).toString('hex');
+    this.readonlyToken = '';
+    this.expectedMcpHash = '';
+    this.expectedReadonlyMcpHash = '';
     this._tasksPersistTimer = null;
     this._metricsPersistTimer = null;
     this._tasksDirty = false;
@@ -518,6 +544,11 @@ export class CommanderStore {
         ? saved.webhookEvents.filter((e) => typeof e === 'string' && DEFAULT_WEBHOOK_EVENTS.includes(e))
         : [...DEFAULT_WEBHOOK_EVENTS],
       stallThresholdSec: clampInt(saved.stallThresholdSec, 30, 3600, 180),
+      approvalTimeoutSec: clampInt(saved.approvalTimeoutSec, 60, 7200, 600),
+      readonlyEnabled: typeof saved.readonlyEnabled === 'boolean' ? saved.readonlyEnabled : false,
+      readonlyAllowedProjects: Array.isArray(saved.readonlyAllowedProjects)
+        ? saved.readonlyAllowedProjects.map((p) => String(p || '').trim()).filter(Boolean).slice(0, 100)
+        : [],
       port: Number.isInteger(saved.port) && saved.port >= 0 && saved.port <= 65535 ? saved.port : DEFAULT_PORT,
       commanderWorkflowPrompt: resolvedWorkflowPrompt,
       workerDeliveryPrompt: resolvedWorkerPrompt,
@@ -608,6 +639,16 @@ export class CommanderStore {
       next.webhookEvents = [...DEFAULT_WEBHOOK_EVENTS];
     }
     next.stallThresholdSec = clampInt(next.stallThresholdSec, 30, 3600, this.config.stallThresholdSec);
+    next.approvalTimeoutSec = clampInt(next.approvalTimeoutSec, 60, 7200, this.config.approvalTimeoutSec ?? 600);
+    next.readonlyEnabled = typeof next.readonlyEnabled === 'boolean' ? next.readonlyEnabled : Boolean(this.config.readonlyEnabled);
+    if (Array.isArray(patch?.readonlyAllowedProjects)) {
+      next.readonlyAllowedProjects = patch.readonlyAllowedProjects
+        .map((p) => String(p || '').trim())
+        .filter(Boolean)
+        .slice(0, 100);
+    } else if (!Array.isArray(next.readonlyAllowedProjects)) {
+      next.readonlyAllowedProjects = [];
+    }
     if (!Number.isInteger(next.port) || next.port < 0 || next.port > 65535) next.port = this.config.port;
     if (typeof next.commanderWorkflowPrompt !== 'string' || !next.commanderWorkflowPrompt.trim()) {
       next.commanderWorkflowPrompt = DEFAULT_COMMANDER_WORKFLOW_PROMPT;
@@ -1721,18 +1762,130 @@ export class CommanderStore {
     const info = {
       plugin: PLUGIN_ID,
       version: PLUGIN_VERSION,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
       host: '127.0.0.1',
       port,
       url: `http://127.0.0.1:${port}`,
       token: this.token,
       pid: process.pid,
+      expectedMcpHash: this.expectedMcpHash || '',
       startedAt: new Date().toISOString(),
     };
     atomicWriteJson(this.bridgePath, info);
+    if (this.config.readonlyEnabled) {
+      if (!this.readonlyToken) {
+        this.readonlyToken = randomBytes(24).toString('hex');
+      }
+      this.writeReadonlyBridgeInfo(port);
+    } else {
+      this.removeReadonlyBridgeInfo();
+    }
     return info;
   }
 
+  writeReadonlyBridgeInfo(port) {
+    if (!this.readonlyToken) {
+      this.readonlyToken = randomBytes(24).toString('hex');
+    }
+    const info = {
+      plugin: PLUGIN_ID,
+      scope: 'readonly',
+      version: PLUGIN_VERSION,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      host: '127.0.0.1',
+      port,
+      url: `http://127.0.0.1:${port}`,
+      token: this.readonlyToken,
+      allowedProjects: Array.isArray(this.config.readonlyAllowedProjects) ? [...this.config.readonlyAllowedProjects] : [],
+      pid: process.pid,
+      expectedReadonlyMcpHash: this.expectedReadonlyMcpHash || '',
+      startedAt: new Date().toISOString(),
+    };
+    atomicWriteJson(this.readonlyBridgePath, info);
+    return info;
+  }
+
+  rotateReadonlyToken(port = null) {
+    this.readonlyToken = randomBytes(24).toString('hex');
+    const resolvedPort = Number.isInteger(port) ? port : (readJsonSafe(this.bridgePath, null)?.port ?? this.config.port);
+    if (this.config.readonlyEnabled && Number.isInteger(resolvedPort)) {
+      this.writeReadonlyBridgeInfo(resolvedPort);
+    }
+    return { tokenIssued: true, readonlyEnabled: Boolean(this.config.readonlyEnabled) };
+  }
+
+  revokeReadonlyToken() {
+    this.readonlyToken = '';
+    this.removeReadonlyBridgeInfo();
+    return { revoked: true };
+  }
+
+  removeReadonlyBridgeInfo() {
+    try {
+      if (fs.existsSync(this.readonlyBridgePath)) {
+        fs.unlinkSync(this.readonlyBridgePath);
+      }
+    } catch { /* ignore */ }
+  }
+
+  stageRuntimeFiles(runtimeSrcDir) {
+    if (!runtimeSrcDir || !fs.existsSync(runtimeSrcDir)) return null;
+    fs.mkdirSync(this.runtimeDir, { recursive: true });
+    const files = ['mcp-server.mjs', 'mcp-readonly.mjs'];
+    const hashes = {};
+    for (const file of files) {
+      const src = path.join(runtimeSrcDir, file);
+      if (!fs.existsSync(src)) continue;
+      const dst = path.join(this.runtimeDir, file);
+      const buf = fs.readFileSync(src);
+      const tmp = `${dst}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, dst);
+      hashes[file] = createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    }
+    this.expectedMcpHash = hashes['mcp-server.mjs'] || '';
+    this.expectedReadonlyMcpHash = hashes['mcp-readonly.mjs'] || '';
+    const manifest = {
+      plugin: PLUGIN_ID,
+      version: PLUGIN_VERSION,
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      mcpHash: this.expectedMcpHash,
+      readonlyMcpHash: this.expectedReadonlyMcpHash,
+      stagedAt: new Date().toISOString(),
+    };
+    atomicWriteJson(this.runtimeManifestPath, manifest);
+    return manifest;
+  }
+
+  finalizeIdempotencyForSession(sessionId, terminalStatus = 'completed', errorCode = '') {
+    if (!sessionId) return 0;
+    const doc = this._readIdempotencyDoc();
+    const nowIso = new Date().toISOString();
+    let updated = 0;
+    for (const [k, rec] of Object.entries(doc.records)) {
+      if (!rec || rec.sessionId !== sessionId) continue;
+      if (rec.status === 'pending' || rec.status === 'running') {
+        doc.records[k] = {
+          ...rec,
+          status: terminalStatus === 'failed' || terminalStatus === 'error' ? 'failed' : 'completed',
+          resultStatus: String(terminalStatus || 'completed'),
+          errorCode: String(errorCode || rec.errorCode || ''),
+          updatedAt: nowIso,
+          finishedAt: nowIso,
+        };
+        updated += 1;
+      }
+    }
+    if (updated > 0) {
+      try {
+        atomicWriteJson(this.idempotencyPath, doc);
+      } catch { /* ignore */ }
+    }
+    return updated;
+  }
+
   removeBridgeInfo() {
+    this.removeReadonlyBridgeInfo();
     try {
       const current = readJsonSafe(this.bridgePath, null);
       if (current && current.pid === process.pid) {

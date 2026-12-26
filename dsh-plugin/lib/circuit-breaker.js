@@ -1,8 +1,11 @@
+import { randomBytes } from 'node:crypto';
+
 export const RECOVERABLE_UPSTREAM_RE = /\b(403|429|500|502|503|504)\b|rate[\s_-]?limit|too many requests|quota|insufficient|overloaded|temporarily unavailable|upstream|bad gateway|gateway timeout|timed?\s*out|econnreset|econnrefused|etimedout|fetch failed|socket hang up|service unavailable|forbidden|exhausted|ip_not_allowed|permission_error/i;
 
 const FAILURE_DECAY_MS = 10 * 60 * 1000;
 const MIN_RETRY_AFTER_SEC = 5;
 const MAX_COOLDOWN_SEC = 1800;
+export const DEFAULT_PROBE_TTL_MS = 15 * 60 * 1000;
 
 export function isCircuitTrippableError(msg) {
   const s = String(msg || '');
@@ -122,6 +125,8 @@ export class ModelCircuitBreaker {
         lastSuccessAt: String(raw?.lastSuccessAt || ''),
         cooldownUntil: stillOpen ? until : 0,
         probeInFlight: false,
+        probeToken: '',
+        probeExpiresAt: 0,
       });
       loaded += 1;
     }
@@ -171,6 +176,8 @@ export class ModelCircuitBreaker {
       lastFailedAt: new Date(now).toISOString(),
       cooldownUntil: nextCooldownUntil,
       probeInFlight: false,
+      probeToken: '',
+      probeExpiresAt: 0,
     };
     this.entries.set(key, entry);
     this._notifyChange();
@@ -191,38 +198,81 @@ export class ModelCircuitBreaker {
       lastSuccessAt: new Date(now).toISOString(),
       cooldownUntil: 0,
       probeInFlight: false,
+      probeToken: '',
+      probeExpiresAt: 0,
     });
     this._notifyChange();
   }
 
+  _reclaimExpiredProbe(entry, now = Date.now()) {
+    if (entry?.probeInFlight && entry.probeExpiresAt > 0 && now >= entry.probeExpiresAt) {
+      entry.probeInFlight = false;
+      entry.probeToken = '';
+      entry.probeExpiresAt = 0;
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Returns true if a request is permitted to attempt this model.
-   * For half-open models, only allows a probe when no probe is already in flight.
+   * For half-open models, only allows a probe when no live (non-expired) probe is in flight.
    */
   canAttemptProbe(modelOrKey) {
     const key = toModelKey(modelOrKey);
     const entry = key ? this.entries.get(key) : null;
     if (!entry) return true;
-    const state = computeEntryState(entry, Date.now());
+    const now = Date.now();
+    const state = computeEntryState(entry, now);
     if (state === 'closed') return true;
     if (state === 'open') return false;
+    this._reclaimExpiredProbe(entry, now);
     return !entry.probeInFlight;
+  }
+
+  /**
+   * Acquire the single half-open probe slot and return `{ acquired, token, state }`.
+   * Pass `token` to `releaseProbe(modelOrKey, token)` so late callbacks after TTL reclaim
+   * cannot release or clobber a newer probe.
+   */
+  acquireProbeWithToken(modelOrKey, ttlMs = DEFAULT_PROBE_TTL_MS) {
+    const key = toModelKey(modelOrKey);
+    const entry = key ? this.entries.get(key) : null;
+    if (!entry) return { acquired: true, token: '', state: 'closed' };
+    const now = Date.now();
+    const state = computeEntryState(entry, now);
+    if (state === 'closed') return { acquired: true, token: '', state: 'closed' };
+    if (state === 'open') return { acquired: false, token: '', state: 'open' };
+    this._reclaimExpiredProbe(entry, now);
+    if (entry.probeInFlight) return { acquired: false, token: '', state: 'half-open' };
+    const token = randomBytes(8).toString('hex');
+    entry.probeInFlight = true;
+    entry.probeToken = token;
+    entry.probeExpiresAt = ttlMs > 0 ? now + ttlMs : 0;
+    return { acquired: true, token, state: 'half-open' };
+  }
+
+  /**
+   * Release a half-open probe slot ONLY if `token` matches the active probe owner.
+   * Returns true if released, false if stale/mismatched or not held.
+   */
+  releaseProbe(modelOrKey, token) {
+    const key = toModelKey(modelOrKey);
+    const entry = key ? this.entries.get(key) : null;
+    if (!entry || !entry.probeInFlight || !token) return false;
+    if (entry.probeToken !== token) return false;
+    entry.probeInFlight = false;
+    entry.probeToken = '';
+    entry.probeExpiresAt = 0;
+    return true;
   }
 
   /**
    * Acquire the single half-open probe slot for a model if available.
    * Returns true for closed models and for the single winning half-open probe caller.
    */
-  acquireProbe(modelOrKey) {
-    const key = toModelKey(modelOrKey);
-    const entry = key ? this.entries.get(key) : null;
-    if (!entry) return true;
-    const state = computeEntryState(entry, Date.now());
-    if (state === 'closed') return true;
-    if (state === 'open') return false;
-    if (entry.probeInFlight) return false;
-    entry.probeInFlight = true;
-    return true;
+  acquireProbe(modelOrKey, ttlMs = DEFAULT_PROBE_TTL_MS) {
+    return this.acquireProbeWithToken(modelOrKey, ttlMs).acquired;
   }
 
   getStatus(modelOrKey) {

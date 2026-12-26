@@ -20,7 +20,7 @@ const liveDir = path.join(generationsDir, 'live');
 const desiredPath = path.join(generationsDir, 'desired.json');
 const bridgeFilePath = path.join(harnessDir, 'dsh-commander', 'bridge.json');
 
-const FILES_TO_COPY = ['package.json', 'index.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'lib'];
+const FILES_TO_COPY = ['package.json', 'index.js', 'cordis.patch.yml', 'icon.svg', 'README.md', 'lib', 'runtime'];
 const KEEP_BACKUPS = 5;
 const BACKUP_PREFIX = 'dsh-commander-install-';
 const backupsRoot = path.join(harnessDir, 'Backups');
@@ -140,23 +140,28 @@ function rollbackLatest() {
   if (!fs.existsSync(backupDesiredPath) || !fs.existsSync(backupDesktopPkgPath)) {
     throw new Error(`Backup directory is missing metadata files: ${latest.fullPath}`);
   }
+  // Pre-validate JSON integrity AND generation directory existence BEFORE mutating live metadata
+  const restoredDesiredRaw = fs.readFileSync(backupDesiredPath, 'utf8');
+  const restoredPkgRaw = fs.readFileSync(backupDesktopPkgPath, 'utf8');
+  JSON.parse(restoredDesiredRaw);
+  const restoredPkg = JSON.parse(restoredPkgRaw);
+  const restoredGenId = restoredPkg?.dsh?.desktop?.generationProjection?.plugins?.[pkg.name]?.generationId || '';
+  const restoredPkgDest = restoredGenId ? path.join(liveDir, restoredGenId, 'node_modules', pkg.name) : '';
+  if (restoredGenId && !fs.existsSync(restoredPkgDest)) {
+    throw new Error(
+      `[ABORT] Rollback pre-check failed: generation directory no longer exists on disk (${restoredPkgDest}). Live metadata left untouched.`,
+    );
+  }
   const targetVersion = readInstalledVersion(backupDesktopPkgPath);
   console.log(`Rolling back DSH plugin (${prevVersion} -> ${targetVersion}) from: ${latest.fullPath}`);
   fs.copyFileSync(backupDesiredPath, desiredPath);
   fs.copyFileSync(backupDesktopPkgPath, desktopPkgPath);
 
-  const restoredPkg = JSON.parse(fs.readFileSync(desktopPkgPath, 'utf8'));
-  const restoredGenId = restoredPkg?.dsh?.desktop?.generationProjection?.plugins?.[pkg.name]?.generationId || '';
-  if (restoredGenId) {
-    const restoredPkgDest = path.join(liveDir, restoredGenId, 'node_modules', pkg.name);
+  if (restoredGenId && restoredPkgDest) {
     const linkPath = path.join(desktopNodeModules, pkg.name);
-    if (fs.existsSync(restoredPkgDest)) {
-      removeLinkOrDir(linkPath);
-      fs.symlinkSync(restoredPkgDest, linkPath, 'junction');
-      console.log('Restored junction:', linkPath, '->', restoredPkgDest);
-    } else {
-      console.warn(`[WARN] Restored generation directory no longer exists on disk: ${restoredPkgDest}`);
-    }
+    removeLinkOrDir(linkPath);
+    fs.symlinkSync(restoredPkgDest, linkPath, 'junction');
+    console.log('Restored junction:', linkPath, '->', restoredPkgDest);
   }
   console.log('Successfully rolled back DSH Desktop plugin metadata!');
 }

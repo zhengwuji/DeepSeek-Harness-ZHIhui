@@ -312,6 +312,9 @@ export class DshAdapter {
     this.budgetGuardInFlight = new Set();
     this.cancelledSessions = new Set();
     this.stalledNotified = new Set();
+    this.inFlightApprovals = new Set();
+    this.activeMonitors = new Map(); // sessionId -> { promise, startedAt }
+    this.activeProbeTokens = new Map(); // sessionId -> { modelKey, token }
 
     // Model health circuit breaker (persisted to disk across restarts)
     this._healthPersistTimer = null;
@@ -2990,6 +2993,24 @@ export class DshAdapter {
     // Task 03: Optional single-task idempotency via requestKey (sync reserve BEFORE any await)
     const rawRequestKey = typeof resolvedParams.requestKey === 'string' ? resolvedParams.requestKey.trim() : '';
     const clientSource = String(options?.clientSource || resolvedParams.clientSource || 'default').trim() || 'default';
+
+    // Explicit ownership guard for cross-client handoff: block stale former owner from writing
+    if (targetSessionId && !resolvedParams.forceTakeover) {
+      const targetTask = this.store.getTask(targetSessionId);
+      if (
+        targetTask?.ownerClient
+        && clientSource !== 'default'
+        && clientSource !== 'panel'
+        && clientSource !== 'bridge'
+        && targetTask.ownerClient !== clientSource
+      ) {
+        throw Object.assign(
+          new Error(`Task "${targetSessionId}" is currently owned by "${targetTask.ownerClient}" (handoffSeq=${targetTask.handoffSeq || 0}); caller "${clientSource}" is read-only. Use dsh_handoff_session or pass forceTakeover=true.`),
+          { statusCode: 409, code: 'NOT_TASK_OWNER' },
+        );
+      }
+    }
+
     let idempKey = '';
     if (rawRequestKey) {
       idempKey = `${clientSource}:${rawRequestKey}`;
@@ -3035,6 +3056,18 @@ export class DshAdapter {
         }),
         { sessionId: targetSessionId, priority, bypassPause: Boolean(resolvedParams.bypassPause), isCancelled },
       );
+
+      if (
+        result?.createdNew
+        && result?.sessionId
+        && clientSource
+        && !['default', 'bridge', 'panel'].includes(clientSource)
+      ) {
+        const cur = this.store.getTask(result.sessionId);
+        if (cur && !cur.ownerClient) {
+          this.store.upsertTask({ sessionId: result.sessionId, ownerClient: clientSource, handoffSeq: 0 });
+        }
+      }
 
       if (idempKey) {
         const cls = classifyTaskResult(result);
@@ -3263,9 +3296,21 @@ export class DshAdapter {
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       const candidate = candidateChain[attempt] || null;
       const candKey = toModelKey(candidate);
-      if (!modelOverride && candKey && !this.circuitBreaker.acquireProbe(candKey) && attempt + 1 < maxAttempts) {
-        this.logger?.info?.(`[dsh-commander] skipping model ${candKey} (open/probe-in-flight), trying next candidate`);
-        continue;
+      if (!modelOverride && candKey) {
+        const probe = this.circuitBreaker.acquireProbeWithToken(candKey);
+        if (!probe.acquired) {
+          if (attempt + 1 < maxAttempts) {
+            this.logger?.info?.(`[dsh-commander] skipping model ${candKey} (open/probe-in-flight), trying next candidate`);
+            continue;
+          }
+          throw Object.assign(
+            new Error(`模型 ${candKey} 当前处于半开探测或冷却中（无可用备用候选），请稍后重试或复位模型健康度。`),
+            { statusCode: 429, code: 'MODEL_PROBE_BUSY' },
+          );
+        }
+        if (probe.token) {
+          this.activeProbeTokens.set(sessionId, { modelKey: candKey, token: probe.token });
+        }
       }
       if (candidate && (createdNew || modelOverride || roleToUse || attempt > 0)) {
         try {
@@ -3274,6 +3319,7 @@ export class DshAdapter {
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           this.circuitBreaker.recordFailure(candKey, errMsg, this.store.config.modelCooldownSec ?? 240);
+          this._releaseSessionProbe(sessionId);
           fallbackHistory.push({
             attempt: attempt + 1,
             model: candKey || 'default',
@@ -3488,6 +3534,9 @@ export class DshAdapter {
 
       if (finalWaitResult.status === 'idle' && !noUsableReply) {
         this.circuitBreaker.recordSuccess(candKey);
+        this._releaseSessionProbe(sessionId);
+      } else if (finalWaitResult.status !== 'running') {
+        this._releaseSessionProbe(sessionId);
       }
       break;
     }
@@ -3543,116 +3592,220 @@ export class DshAdapter {
    * Allows external commander AI or panel UI to approve/deny pending tool requests
    * or reply to interactive questions without switching back to DSH Desktop.
    */
-  async respondInput(sessionId, { decision = '', reply = '', requestId = '', wait = false, timeoutMs = 120000 } = {}) {
-    const { sessionController, approval, agents } = this.getServices();
-    const state = await this.readSessionState(sessionId);
-    const pending = state.pendingInput;
-    const normDecision = typeof decision === 'string' ? decision.trim().toLowerCase() : '';
-    const cleanReply = typeof reply === 'string' ? reply.trim() : '';
-
-    if (!normDecision && !cleanReply) {
-      throw Object.assign(new Error('Must provide either decision ("approve"/"deny") or reply text'), { statusCode: 400 });
+  async respondInput(sessionId, { decision = '', reply = '', requestId = '', wait = false, timeoutMs = 120000, caller = '' } = {}) {
+    if (this.inFlightApprovals.has(sessionId)) {
+      throw Object.assign(
+        new Error(`Session "${sessionId}" already has an approval response in flight`),
+        { statusCode: 409, code: 'APPROVAL_IN_PROGRESS' },
+      );
     }
+    this.inFlightApprovals.add(sessionId);
+    try {
+      const { sessionController, approval, agents } = this.getServices();
+      const state = await this.readSessionState(sessionId);
+      const pending = state.pendingInput;
+      const normDecision = typeof decision === 'string' ? decision.trim().toLowerCase() : '';
+      const cleanReply = typeof reply === 'string' ? reply.trim() : '';
 
-    const isApprove = ['approve', 'allow', 'yes', 'accept', 'once', 'always'].includes(normDecision);
-    const isDeny = ['deny', 'reject', 'no', 'cancel'].includes(normDecision);
-    const targetReqId = requestId || pending?.requestId || pending?.id || pending?.approvalId || '';
-    let handledVia = '';
+      if (!normDecision && !cleanReply) {
+        throw Object.assign(new Error('Must provide either decision ("approve"/"deny") or reply text'), { statusCode: 400 });
+      }
 
-    // 1. Try native approval service / sessionController approval handlers first
-    if (isApprove || isDeny) {
-      const approved = isApprove;
-      const agent = agents?.get?.(sessionId);
-      const decisionVal = normDecision === 'always' ? 'always' : (approved ? 'approve' : 'deny');
+      const isApprove = ['approve', 'allow', 'yes', 'accept', 'once', 'always'].includes(normDecision);
+      const isDeny = ['deny', 'reject', 'no', 'cancel'].includes(normDecision);
+      const currentReqId = String(pending?.requestId || pending?.id || pending?.approvalId || '').trim();
+      const requestedId = String(requestId || '').trim();
 
-      if (approval) {
-        if (typeof approval.respond === 'function') {
-          await approval.respond({ sessionId, requestId: targetReqId, decision: decisionVal, approved, reason: cleanReply });
-          handledVia = 'approval.respond';
-        } else if (typeof approval.resolve === 'function') {
-          await approval.resolve(targetReqId || sessionId, approved, cleanReply);
-          handledVia = 'approval.resolve';
-        } else if (typeof approval.decide === 'function') {
-          await approval.decide({ sessionId, agent, requestId: targetReqId, decision: decisionVal, approved });
-          handledVia = 'approval.decide';
-        } else if (approved && typeof approval.approve === 'function') {
-          await approval.approve(targetReqId || sessionId);
-          handledVia = 'approval.approve';
-        } else if (!approved && typeof approval.deny === 'function') {
-          await approval.deny(targetReqId || sessionId, cleanReply);
-          handledVia = 'approval.deny';
+      if (isApprove || isDeny) {
+        if (!pending) {
+          throw Object.assign(
+            new Error(`Session "${sessionId}" has no pending approval request (may already be resolved or stale)`),
+            { statusCode: 409, code: 'APPROVAL_NOT_PENDING' },
+          );
+        }
+        if (requestedId && currentReqId && requestedId !== currentReqId) {
+          throw Object.assign(
+            new Error(`Approval requestId mismatch: requested "${requestedId}", current pending is "${currentReqId}"`),
+            { statusCode: 409, code: 'APPROVAL_STALE_REQUEST_ID' },
+          );
         }
       }
 
-      if (!handledVia && sessionController) {
-        if (typeof sessionController.respondInput === 'function') {
-          await sessionController.respondInput({ sessionId, requestId: targetReqId, decision: decisionVal, approved, text: cleanReply });
+      const targetReqId = requestedId || currentReqId;
+      let handledVia = '';
+
+      // 1. Try native approval service / sessionController approval handlers first
+      if (isApprove || isDeny) {
+        const approved = isApprove;
+        const agent = agents?.get?.(sessionId);
+        const decisionVal = normDecision === 'always' ? 'always' : (approved ? 'approve' : 'deny');
+
+        if (approval) {
+          if (typeof approval.respond === 'function') {
+            await approval.respond({ sessionId, requestId: targetReqId, decision: decisionVal, approved, reason: cleanReply });
+            handledVia = 'approval.respond';
+          } else if (typeof approval.resolve === 'function') {
+            await approval.resolve(targetReqId || sessionId, approved, cleanReply);
+            handledVia = 'approval.resolve';
+          } else if (typeof approval.decide === 'function') {
+            await approval.decide({ sessionId, agent, requestId: targetReqId, decision: decisionVal, approved });
+            handledVia = 'approval.decide';
+          } else if (approved && typeof approval.approve === 'function') {
+            await approval.approve(targetReqId || sessionId);
+            handledVia = 'approval.approve';
+          } else if (!approved && typeof approval.deny === 'function') {
+            await approval.deny(targetReqId || sessionId, cleanReply);
+            handledVia = 'approval.deny';
+          }
+        }
+
+        if (!handledVia && sessionController) {
+          if (typeof sessionController.respondInput === 'function') {
+            await sessionController.respondInput({ sessionId, requestId: targetReqId, decision: decisionVal, approved, text: cleanReply });
+            handledVia = 'sessionController.respondInput';
+          } else if (typeof sessionController.approve === 'function') {
+            await sessionController.approve({ sessionId, requestId: targetReqId, approved, decision: decisionVal });
+            handledVia = 'sessionController.approve';
+          }
+        }
+
+        // Refuse to fake-approve via chat prompt injection when host lacks native approval API
+        if (!handledVia) {
+          throw Object.assign(
+            new Error('当前宿主环境不支持原生远程审批 API，已拒绝通过文本消息伪造批准；请直接在 DSH Desktop 界面完成审批。'),
+            { statusCode: 409, code: 'APPROVAL_API_UNAVAILABLE' },
+          );
+        }
+      }
+
+      // 2. Pure text reply (non-approval question response)
+      if (!handledVia) {
+        if (sessionController && typeof sessionController.respondInput === 'function') {
+          await sessionController.respondInput({
+            sessionId,
+            requestId: targetReqId,
+            text: cleanReply,
+            decision: normDecision || 'reply',
+          });
           handledVia = 'sessionController.respondInput';
-        } else if (typeof sessionController.approve === 'function') {
-          await sessionController.approve({ sessionId, requestId: targetReqId, approved, decision: decisionVal });
-          handledVia = 'sessionController.approve';
+        } else {
+          await this.sendPromptContentToSession(sessionId, [{ type: 'text', text: cleanReply }], `resp_${randomUUID()}`, 'queue');
+          handledVia = 'sessionController.prompt';
         }
       }
-    }
 
-    // 2. If text reply or no dedicated approval API handled it, send input via sessionController / prompt
-    if (!handledVia) {
-      if (sessionController && typeof sessionController.respondInput === 'function') {
-        await sessionController.respondInput({
+      this.cancelledSessions.delete(sessionId);
+      const existing = this.store.getTask(sessionId);
+      if (existing) {
+        this.store.upsertTask({
           sessionId,
-          requestId: targetReqId,
-          text: cleanReply || (isApprove ? '同意，请继续执行。' : '拒绝此操作，请换一种安全方式继续。'),
-          decision: normDecision || 'reply',
+          status: 'running',
+          stoppedEarly: false,
+          stopReason: '',
+          pendingInput: null,
+          awaitingApprovalSince: '',
+          lastAfterSeq: state.cursor,
+          lastActivityAt: new Date().toISOString(),
         });
-        handledVia = 'sessionController.respondInput';
-      } else {
-        const textToSend = cleanReply
-          || (isApprove ? '【指挥中心远程审批：已批准】请继续执行任务。' : '【指挥中心远程审批：已拒绝该操作】请取消该高危操作并改用安全方案继续完成任务。');
-        await this.sendPromptContentToSession(sessionId, [{ type: 'text', text: textToSend }], `resp_${randomUUID()}`, 'queue');
-        handledVia = 'sessionController.prompt';
       }
-    }
 
-    this.cancelledSessions.delete(sessionId);
-    const existing = this.store.getTask(sessionId);
-    if (existing) {
-      this.store.upsertTask({
+      this.emitSessionEvent(sessionId, {
+        type: 'approval-response',
+        decision: normDecision || 'reply',
+        caller: String(caller || ''),
+        handledVia,
+        summary: `远程批复：${normDecision || 'reply'}${cleanReply ? ` (${cleanReply.slice(0, 80)})` : ''}`,
+      });
+
+      let waitResult = null;
+      if (wait) {
+        waitResult = await this.waitForSession(sessionId, {
+          afterSeq: state.cursor,
+          timeoutMs: Math.min(Math.max(Number(timeoutMs) || 120000, 1000), 300000),
+        });
+      }
+
+      return {
+        ok: true,
         sessionId,
-        status: 'running',
-        stoppedEarly: false,
-        stopReason: '',
-        pendingInput: null,
-        lastAfterSeq: state.cursor,
-        lastActivityAt: new Date().toISOString(),
-      });
+        decision: normDecision || 'reply',
+        requestId: targetReqId,
+        reply: cleanReply,
+        handledVia,
+        ...(waitResult ? { waitResult } : {}),
+      };
+    } finally {
+      this.inFlightApprovals.delete(sessionId);
     }
+  }
 
-    this.emitSessionEvent(sessionId, {
-      type: 'approval-response',
-      decision: normDecision || 'reply',
-      handledVia,
-      summary: `远程批复：${normDecision || 'reply'}${cleanReply ? ` (${cleanReply.slice(0, 80)})` : ''}`,
-    });
-
-    let waitResult = null;
-    if (wait) {
-      waitResult = await this.waitForSession(sessionId, {
-        afterSeq: state.cursor,
-        timeoutMs: Math.min(Math.max(Number(timeoutMs) || 120000, 1000), 300000),
-      });
-    }
-
-    return {
-      ok: true,
-      sessionId,
-      decision: normDecision || 'reply',
-      reply: cleanReply,
-      handledVia,
-      ...(waitResult ? { waitResult } : {}),
-    };
+  _releaseSessionProbe(sessionId) {
+    const held = this.activeProbeTokens.get(sessionId);
+    if (!held) return false;
+    this.activeProbeTokens.delete(sessionId);
+    return this.circuitBreaker.releaseProbe(held.modelKey, held.token);
   }
 
   async waitForSession(sessionId, options = {}) {
+    // Share ONE active monitor loop per sessionId across concurrent clients so autoContinue
+    // nudges and verifyCommand never execute twice; each subscriber keeps its own timeout/abort.
+    const existingMonitor = this.activeMonitors.get(sessionId);
+    if (existingMonitor && !options._internalMonitor) {
+      const subTimeoutMs = Math.min(Math.max(Number(options.timeoutMs) || 180000, 1000), 300000);
+      const subSignal = options.signal || null;
+      const startCursor = Number.isSafeInteger(options.afterSeq) ? options.afterSeq : -1;
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (subSignal) subSignal.removeEventListener('abort', onAbort);
+          fn(val);
+        };
+        const onAbort = () => done(resolve, {
+          sessionId,
+          reason: 'client-aborted',
+          status: 'running',
+          cursor: startCursor,
+          aborted: true,
+          sharedMonitor: true,
+        });
+        const timer = setTimeout(() => done(resolve, {
+          sessionId,
+          reason: 'timeout',
+          status: 'running',
+          cursor: startCursor,
+          timedOut: true,
+          sharedMonitor: true,
+        }), subTimeoutMs);
+        timer.unref?.();
+        if (subSignal) {
+          if (subSignal.aborted) {
+            onAbort();
+            return;
+          }
+          subSignal.addEventListener('abort', onAbort, { once: true });
+        }
+        existingMonitor.promise.then(
+          (res) => done(resolve, { ...res, sharedMonitor: true }),
+          (err) => done(reject, err),
+        );
+      });
+    }
+
+    const monitorPromise = this._runSingleWaitLoop(sessionId, options);
+    this.activeMonitors.set(sessionId, { promise: monitorPromise, startedAt: Date.now() });
+    try {
+      return await monitorPromise;
+    } finally {
+      if (this.activeMonitors.get(sessionId)?.promise === monitorPromise) {
+        this.activeMonitors.delete(sessionId);
+      }
+    }
+  }
+
+  async _runSingleWaitLoop(sessionId, options = {}) {
     const { sessionController } = this.getServices();
     if (!sessionController || typeof sessionController.wait !== 'function') {
       throw Object.assign(new Error('DSH sessionController.wait is unavailable'), { statusCode: 503 });
@@ -3907,15 +4060,27 @@ export class DshAdapter {
               if (this.store.config.autoEscalateOnRetry !== false && reasoningTarget) {
                 const escCandidates = [reasoningTarget, ...(this.store.config.fallbackModels || [])].filter(Boolean);
                 const { ordered: orderedEsc } = this.circuitBreaker.orderCandidates(escCandidates);
-                const escTarget = orderedEsc.find((c) => this.circuitBreaker.acquireProbe(toModelKey(c))) || null;
+                let escTarget = null;
+                let escProbeToken = '';
+                for (const cand of orderedEsc) {
+                  const p = this.circuitBreaker.acquireProbeWithToken(toModelKey(cand));
+                  if (p.acquired) {
+                    escTarget = cand;
+                    escProbeToken = p.token;
+                    break;
+                  }
+                }
                 if (escTarget) {
+                  const escKey = toModelKey(escTarget);
                   try {
                     const esc = await this.applyModelToSession(sessionId, escTarget);
                     if (esc) {
                       this.store.upsertTask({ sessionId, model: esc, escalatedModel: true });
                     }
                   } catch (escErr) {
-                    this.circuitBreaker.recordFailure(toModelKey(escTarget), escErr instanceof Error ? escErr.message : String(escErr), this.store.config.modelCooldownSec ?? 240);
+                    this.circuitBreaker.recordFailure(escKey, escErr instanceof Error ? escErr.message : String(escErr), this.store.config.modelCooldownSec ?? 240);
+                  } finally {
+                    if (escProbeToken) this.circuitBreaker.releaseProbe(escKey, escProbeToken);
                   }
                 }
               }
@@ -4021,6 +4186,12 @@ export class DshAdapter {
     const fullState = await this.readSessionState(sessionId).catch(() => null);
     if (status !== 'running') {
       this.store.clearTaskActive?.(sessionId);
+      this._releaseSessionProbe(sessionId);
+      this.store.finalizeIdempotencyForSession?.(
+        sessionId,
+        status === 'error' ? 'failed' : (status === 'cancelled' ? 'cancelled' : (verifyResult && !verifyResult.passed ? 'failed' : 'completed')),
+        stopReason !== 'settled' ? stopReason : '',
+      );
     }
     const finalSafety = changes?.available && safetyEnabled
       ? evaluateChangeSafety(changes, {
@@ -4066,6 +4237,9 @@ export class DshAdapter {
         sessionId,
         status,
         pendingInput: status === 'input-required' ? (state?.pendingInput || { pending: true }) : null,
+        awaitingApprovalSince: status === 'input-required'
+          ? (refreshedForTimeline?.awaitingApprovalSince || new Date().toISOString())
+          : '',
         autoContinueCount,
         stoppedEarly,
         stopReason,
@@ -4514,16 +4688,176 @@ export class DshAdapter {
         this.notify('DSH 指挥中心 · 疑似卡死提醒', `任务「${t.title || t.sessionId}」已无响应 ${lastActivityAgoSec} 秒，建议查看或介入。`, `stall:${t.sessionId}`);
       }
 
+      const approvalWaitSec = (liveStatus === 'input-required' && t.awaitingApprovalSince)
+        ? Math.max(0, Math.round((now - Date.parse(t.awaitingApprovalSince)) / 1000))
+        : 0;
+      const approvalTimeoutSec = Math.max(60, Number(this.store.config.approvalTimeoutSec) || 600);
+      const approvalTimedOut = liveStatus === 'input-required' && approvalWaitSec >= approvalTimeoutSec;
+
       return {
         ...t,
         status: liveStatus,
         elapsedSec,
         lastActivityAgoSec,
         isStalled,
+        approvalWaitSec,
+        approvalTimedOut,
       };
     });
 
     if (changed) this.store.scheduleTasksPersist(600);
     return tasks;
+  }
+
+  /**
+   * Explicit cross-client task handoff (`ownerClient` transfer with optimistic `expectedOwner` CAS).
+   * Returns a structured handoff packet so the receiving AI resumes with full context without re-dispatching.
+   */
+  handoffTask(sessionId, { expectedOwner = '', fromClient = '', toClient = '', reason = '', note = '', force = false } = {}) {
+    const task = this.store.getTask(sessionId);
+    if (!task) {
+      throw Object.assign(new Error(`Task "${sessionId}" not found`), { statusCode: 404, code: 'TASK_NOT_FOUND' });
+    }
+    const targetOwner = String(toClient || '').trim();
+    if (!targetOwner) {
+      throw Object.assign(new Error('toClient is required for handoff'), { statusCode: 400 });
+    }
+    const currentOwner = String(task.ownerClient || '').trim();
+    const expected = String(expectedOwner || fromClient || '').trim();
+    if (!force && expected && currentOwner && currentOwner !== expected) {
+      throw Object.assign(
+        new Error(`Handoff conflict: current owner is "${currentOwner}", expected "${expected}"`),
+        { statusCode: 409, code: 'HANDOFF_CONFLICT' },
+      );
+    }
+    const prevSeq = Number(task.handoffSeq) || 0;
+    const nextSeq = prevSeq + 1;
+    const observers = new Set(Array.isArray(task.observerClients) ? task.observerClients : []);
+    if (currentOwner && currentOwner !== targetOwner) observers.add(currentOwner);
+    if (fromClient && fromClient !== targetOwner) observers.add(fromClient);
+    observers.delete(targetOwner);
+
+    const handoffRecord = {
+      handoffSeq: nextSeq,
+      fromClient: currentOwner || fromClient || 'unowned',
+      toClient: targetOwner,
+      reason: String(reason || '').slice(0, 300),
+      note: String(note || '').slice(0, 1000),
+      at: new Date().toISOString(),
+    };
+    const updated = this.store.upsertTask({
+      sessionId,
+      ownerClient: targetOwner,
+      handoffSeq: nextSeq,
+      observerClients: [...observers],
+      lastHandoff: handoffRecord,
+    });
+    this.emitSessionEvent(sessionId, {
+      type: 'handoff',
+      summary: `任务所有权移交：${handoffRecord.fromClient} -> ${targetOwner} (#${nextSeq})`,
+      ...handoffRecord,
+    });
+
+    const nextAction = updated.status === 'input-required'
+      ? 'respond_input'
+      : (updated.status === 'running'
+        ? 'wait_and_monitor'
+        : (updated.verifyResult && !updated.verifyResult.passed
+          ? 'fix_verify_failure'
+          : 'review_diff_and_verify'));
+
+    return {
+      ok: true,
+      sessionId,
+      handoff: handoffRecord,
+      packet: {
+        sessionId,
+        title: updated.title || '',
+        cwd: updated.cwd || '',
+        status: updated.status,
+        ownerClient: updated.ownerClient,
+        observerClients: updated.observerClients || [],
+        handoffSeq: nextSeq,
+        model: updated.model || null,
+        pendingInput: updated.pendingInput || null,
+        verifyResult: updated.verifyResult || null,
+        changesSummary: updated.changesSummary || null,
+        lastSummary: updated.lastSummary || '',
+        lastError: updated.lastError || '',
+        nextAction,
+      },
+    };
+  }
+
+  _matchReadonlyProject(task, allowedProjects) {
+    if (!Array.isArray(allowedProjects) || allowedProjects.length === 0) return null;
+    const cwd = String(task?.cwd || '').replace(/\\/g, '/').toLowerCase();
+    const baseName = task?.cwd ? path.basename(task.cwd) : '';
+    const title = String(task?.title || '').toLowerCase();
+    for (const raw of allowedProjects) {
+      const rule = String(raw || '').trim().replace(/\\/g, '/').toLowerCase();
+      if (!rule) continue;
+      if (cwd && (cwd === rule || cwd.endsWith(`/${rule}`) || cwd.includes(`/${rule}/`) || path.basename(cwd) === rule)) {
+        return baseName || raw;
+      }
+      if (!cwd && title && title.includes(rule)) {
+        return String(raw);
+      }
+    }
+    return null;
+  }
+
+  _redactTextForReadonly(text, maxLen = 280) {
+    let s = String(text || '');
+    s = s.replace(/(?:sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._-]{12,}|[A-Fa-f0-9]{40,})/g, '[REDACTED]');
+    s = s.replace(/[A-Za-z]:\\(?:Users|Windows|Program Files)[^\s"'`)]+/gi, '[LOCAL_PATH]');
+    return s.slice(0, maxLen);
+  }
+
+  async listReadonlyTasks() {
+    const allowed = this.store.config.readonlyAllowedProjects || [];
+    const tasks = await this.listTasksWithLiveStatus();
+    const out = [];
+    for (const t of tasks) {
+      const projectLabel = this._matchReadonlyProject(t, allowed);
+      if (!projectLabel) continue;
+      out.push(this._toReadonlySummary(t, projectLabel));
+    }
+    return out;
+  }
+
+  async getReadonlyTask(sessionId) {
+    const allowed = this.store.config.readonlyAllowedProjects || [];
+    const tasks = await this.listTasksWithLiveStatus();
+    const t = tasks.find((x) => x.sessionId === sessionId);
+    if (!t) {
+      throw Object.assign(new Error(`Task "${sessionId}" not found or not authorized`), { statusCode: 404, code: 'READONLY_TASK_NOT_FOUND' });
+    }
+    const projectLabel = this._matchReadonlyProject(t, allowed);
+    if (!projectLabel) {
+      throw Object.assign(new Error(`Task "${sessionId}" is not in readonlyAllowedProjects`), { statusCode: 403, code: 'READONLY_PROJECT_DENIED' });
+    }
+    return this._toReadonlySummary(t, projectLabel);
+  }
+
+  _toReadonlySummary(t, projectLabel) {
+    return {
+      sessionId: t.sessionId,
+      project: projectLabel,
+      title: this._redactTextForReadonly(t.title || '', 120),
+      status: t.status,
+      elapsedSec: t.elapsedSec || 0,
+      lastActivityAgoSec: t.lastActivityAgoSec || 0,
+      isStalled: Boolean(t.isStalled),
+      needsApproval: t.status === 'input-required',
+      approvalWaitSec: t.approvalWaitSec || 0,
+      verifyPassed: t.verifyResult ? Boolean(t.verifyResult.passed) : null,
+      verifySummary: t.verifyResult
+        ? this._redactTextForReadonly(t.verifyResult.summary || (t.verifyResult.passed ? 'passed' : `exit ${t.verifyResult.exitCode}`), 200)
+        : '',
+      totalChangedFiles: t.changesSummary?.totalChanged || 0,
+      summary: this._redactTextForReadonly(t.lastSummary || '', 260),
+      updatedAt: t.updatedAt || t.lastActivityAt || '',
+    };
   }
 }

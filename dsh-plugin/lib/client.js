@@ -1,5 +1,5 @@
 /**
- * DSH Commander v10 浏览器端 UI（零构建产物）。
+ * DSH Commander v11 浏览器端 UI（零构建产物）。
  * - 左侧栏「指挥中心」（sidebar.panellist + main，4-Tab 模块化界面）
  * - 插件页行内配置卡片（plugins.row.config）
  */
@@ -1776,7 +1776,7 @@ window.__ModuleLoader__.load({
       }, [state?.modelHealth?.items, healthFetchedAt, healthTick]);
 
       if (loading || !state || !draft || !numInputs) {
-        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v10...');
+        return h('div', { className: compact ? 'dc-compact' : 'dc-page' }, '正在加载 DSH 指挥中心 v11...');
       }
 
       const groups = state.catalog?.groups || [];
@@ -3214,9 +3214,15 @@ window.__ModuleLoader__.load({
               ),
               h('div', { className: 'dc-list' },
                 (state.clients || []).map((c) => h('div', { key: c.id, className: 'dc-item-top' },
-                  h('span', { className: 'dc-sub', style: { wordBreak: 'break-all', flex: '1 1 280px' } }, `${c.name} · ${c.configPath}${c.serverExists === false ? ' (警告：MCP 脚本缺失)' : ''}`),
+                  h('span', { className: 'dc-sub', style: { wordBreak: 'break-all', flex: '1 1 280px' } }, `${c.name} · ${c.configPath}${c.statusWarning ? ` (${c.statusWarning})` : (c.serverExists === false ? ' (警告：MCP 脚本缺失)' : '')}`),
                   h('div', { className: 'dc-row' },
-                    h('span', { className: c.configured ? 'dc-badge dc-badge-ok' : 'dc-badge' }, c.configured ? '已接入' : (c.detected ? '已检测到未配置' : '未检测到')),
+                    h('span', {
+                      className: c.configured
+                        ? ((c.configuredScriptExists !== false && c.hashMatches !== false) ? 'dc-badge dc-badge-ok' : 'dc-badge dc-badge-warn')
+                        : 'dc-badge',
+                    }, c.configured
+                      ? (c.configuredScriptExists === false ? '脚本缺失' : (c.hashMatches === false ? '版本漂移' : '已对齐'))
+                      : (c.detected ? '已检测到未配置' : '未检测到')),
                     c.writable ? h('button', { className: 'dc-btn dc-btn-sm', onClick: () => void handleInstallClient(c.id) }, c.configured ? '重新写入' : '一键写入') : null,
                   ),
                 )),
