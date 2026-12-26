@@ -1,4 +1,4 @@
-# DSH Commander (`dsh-commander` v11) — AI 协同使用教程
+# DSH Commander (`dsh-commander` v12) — AI 协同使用教程
 
 > 本文档面向接入本项目的 **外部 AI 助手 / Agent**（如 Antigravity、Claude Code、Codex、Cursor、Windsurf 或自研 Agent），帮助你快速接入并通过本机安全桥接指挥 **DSH Desktop** 完成开发、验收、审批、审核与交付闭环。
 
@@ -35,7 +35,8 @@
 
 ### 方式 A：通过 MCP 客户端接入（推荐）
 
-- **Antigravity**：安装后自动通过 [`antigravity-plugin/mcp_config.json`](antigravity-plugin/mcp_config.json) 加载。
+- **Antigravity**：安装后自动通过 [`antigravity-plugin/mcp_config.json`](antigravity-plugin/mcp_config.json) 加载 MCP 工具，并在右上角「插件」下拉菜单中提供原生侧边栏面板 **「DSH 指挥中心」**（`sidecars/panel`）。
+- **通用本机 Web 指挥台（适用于 Codex / Claude Code / Windsurf / 任意 CLI）**：运行 `node scripts/open-ui.mjs` 即可在浏览器打开同一个精简指挥面板（`http://127.0.0.1:<port>/ui`，HTML 本身不含密钥，通过 `#token=` 或粘贴 Token 会话内鉴权）。
 - **Claude Code / Cursor / Windsurf / Codex / VS Code Cline / Roo Code / OpenCode**：可在 DSH Desktop 左侧栏「指挥中心 → 项目与高级」Tab 一键写入配置（缺入口默认拒绝写入，并自动写入 `DSH_COMMANDER_CALLER` 区分调用端），也可用 `node scripts/doctor.mjs` 检查 4 级连通状态：
   - **JSON 配置（Claude Code `~/.claude.json`、Cursor `~/.cursor/mcp.json`、Windsurf `~/.codeium/windsurf/mcp_config.json`、VS Code Cline/Roo Code `globalStorage/.../settings/*.json`）**：
     ```json

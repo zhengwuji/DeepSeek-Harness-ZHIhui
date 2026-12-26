@@ -1,7 +1,13 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { detectExternalClients, installExternalClientMcp, verifyMcpStdio } from './client-installer.js';
 import { BRIDGE_PROTOCOL_VERSION, DEFAULT_PORT, PLUGIN_ID, PLUGIN_VERSION, resolveMcpServerPath } from './store.js';
+
+const __bridgeDir = path.dirname(fileURLToPath(import.meta.url));
+const BUNDLED_DASHBOARD_PATH = path.resolve(__bridgeDir, '..', 'runtime', 'dashboard.html');
 
 const BODY_READ_TIMEOUT_MS = 15_000;
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -346,6 +352,24 @@ export class CommanderBridgeServer {
       // Enforce Origin restriction on non-OPTIONS requests too (blocks browser CSRF from foreign origins)
       if (req.headers.origin && !allowedOrigin) {
         return sendJson(res, 403, { ok: false, error: 'Forbidden: origin not allowed' });
+      }
+
+      // Universal local Web UI shell (zero secrets embedded; API calls still require Bearer token)
+      if (method === 'GET' && (pathname === '/ui' || pathname === '/ui/')) {
+        const stagedPath = path.join(this.store.runtimeDir, 'dashboard.html');
+        const htmlPath = fs.existsSync(stagedPath) ? stagedPath : BUNDLED_DASHBOARD_PATH;
+        if (!fs.existsSync(htmlPath)) {
+          return sendJson(res, 404, { ok: false, error: 'Web UI dashboard.html not found' });
+        }
+        const htmlBuf = fs.readFileSync(htmlPath);
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Length': htmlBuf.length,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(htmlBuf);
+        return;
       }
 
       const authScope = this._resolveAuthScope(req.headers.authorization);
@@ -853,6 +877,13 @@ export class CommanderBridgeServer {
           },
           clients,
         }, corsHeaders);
+      }
+
+      if (method === 'POST' && pathname === '/v1/clients/install') {
+        const body = await readJsonBody(req);
+        const mcpPath = resolveMcpServerPath(this.store.stateDir);
+        const resInstall = installExternalClientMcp(body?.clientId, undefined, mcpPath);
+        return sendJson(res, 200, { ...resInstall, clients: detectExternalClients(undefined, mcpPath) }, corsHeaders);
       }
 
       if (method === 'POST' && pathname === '/v1/followup') {

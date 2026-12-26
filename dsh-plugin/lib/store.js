@@ -10,7 +10,7 @@ export const ARCHIVE_CHUNK_BYTES = 64 * 1024;
 export const MAX_BATCH_RECORDS = 100;
 
 export const PLUGIN_ID = 'dsh-commander';
-export const PLUGIN_VERSION = '11.0.0';
+export const PLUGIN_VERSION = '12.0.0';
 export const BRIDGE_PROTOCOL_VERSION = 2;
 export const DEFAULT_PORT = 19731;
 export const MAX_TASKS = 50;
@@ -1831,7 +1831,7 @@ export class CommanderStore {
   stageRuntimeFiles(runtimeSrcDir) {
     if (!runtimeSrcDir || !fs.existsSync(runtimeSrcDir)) return null;
     fs.mkdirSync(this.runtimeDir, { recursive: true });
-    const files = ['mcp-server.mjs', 'mcp-readonly.mjs'];
+    const files = ['mcp-server.mjs', 'mcp-readonly.mjs', 'dashboard.html'];
     const hashes = {};
     for (const file of files) {
       const src = path.join(runtimeSrcDir, file);

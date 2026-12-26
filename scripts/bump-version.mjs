@@ -122,6 +122,14 @@ function main() {
       { label: 'header comment', match: /(DSH Commander \()v\d+(\)\.)/, replace: `$1${vStr}$2` },
       { label: 'SERVER_VERSION', match: /const SERVER_VERSION = '[^']+';/, replace: `const SERVER_VERSION = '${semver}';` },
     ]],
+    ['antigravity-plugin/ui/dashboard.html', [
+      { label: 'title', match: /(<title>DSH 指挥中心 \()v\d+(\)<\/title>)/, replace: `$1${vStr}$2` },
+      { label: 'verBadge', match: /(<span id="verBadge" class="badge">)v\d+(<\/span>)/, replace: `$1${vStr}$2` },
+    ]],
+    ['dsh-plugin/runtime/dashboard.html', [
+      { label: 'title', match: /(<title>DSH 指挥中心 \()v\d+(\)<\/title>)/, replace: `$1${vStr}$2` },
+      { label: 'verBadge', match: /(<span id="verBadge" class="badge">)v\d+(<\/span>)/, replace: `$1${vStr}$2` },
+    ]],
     ['dsh-plugin/lib/client.js', [
       { label: 'header comment', match: /(^\s*\*\s*DSH Commander )v\d+( 浏览器端 UI)/m, replace: `$1${vStr}$2` },
       { label: 'loading text', match: /('正在加载 DSH 指挥中心 )v\d+(\.\.\.')/, replace: `$1${vStr}$2` },
@@ -155,6 +163,11 @@ function main() {
       if (!fs.existsSync(a) || !fs.existsSync(b) || !fs.readFileSync(a).equals(fs.readFileSync(b))) {
         errors.push(`[runtime drift] antigravity-plugin/server/${f} and dsh-plugin/runtime/${f} are not identical`);
       }
+    }
+    const uiA = path.join(repoRoot, 'antigravity-plugin', 'ui', 'dashboard.html');
+    const uiB = path.join(repoRoot, 'dsh-plugin', 'runtime', 'dashboard.html');
+    if (!fs.existsSync(uiA) || !fs.existsSync(uiB) || !fs.readFileSync(uiA).equals(fs.readFileSync(uiB))) {
+      errors.push('[runtime drift] antigravity-plugin/ui/dashboard.html and dsh-plugin/runtime/dashboard.html are not identical');
     }
     if (toolCount > 0) {
       const tutorial = readText('AI使用教程.md');

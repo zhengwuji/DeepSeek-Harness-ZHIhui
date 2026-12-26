@@ -1,10 +1,10 @@
-# DeepSeek-Harness 指挥中心 (`dsh-commander` v11)
+# DeepSeek-Harness 指挥中心 (`dsh-commander` v12)
 
 让外部 AI（Antigravity、Claude Code、Codex、Cursor、Windsurf 等）通过本机安全桥接（`127.0.0.1` + Bearer Token）直接指挥你的 **DSH Desktop**，严格使用你在 DSH 界面里手动选好的 AI 模型干活，并固化全链路自动化验收、远程审批、防偷停、防烧额度与无打扰安全保障。
 
 > 面向外部 AI Agent 的完整接入手册与工具速查见：[AI使用教程.md](AI使用教程.md)。
 
-## 核心功能清单（v11）
+## 核心功能清单（v12）
 
 1. **手动选定接单模型 + 快捷槽位（最多 8 个）+ 角色自动路由**：支持按提供方筛选、关键词秒搜、视觉标记（`[图]`）及推理强度；可选绑定「常规编码 / 视觉识图 / 疑难深思」角色模型（带截图自动切视觉模型、返工/验收失败自动升级深思模型）。
 2. **主/备模型自动故障切换链 + 模型健康度断路器**：主模型遇 `403/429/5xx`/限流/超时自动切备用模型续跑，并将异常模型自动置入短时冷却（默认 240s），新单直接绕行健康模型，支持面板与 `dsh_model_health` 手动复位。
@@ -21,6 +21,7 @@
 13. **任务 DAG 依赖编排、远程 Webhook 推送与变更安全护栏**：`dsh_dispatch_batch` 支持 `id` + `dependsOn` 拓扑编排、防环校验、上游摘要注入、未完成/等待审批自动暂停下游（`allowOnFailure` 仅允许越过明确失败）；支持单任务 `requestKey` 幂等重试复用与 `dsh_preview_dispatch` 只读配置预览；远程推送支持通用 Webhook / 飞书 / 钉钉 / 企业微信 / Telegram；支持分层验收（`fastVerifyCommand` → `fullVerifyCommand`）与禁改路径/文件数上限护栏（`warn`/`block`）。
 14. **冷归档分块翻页检索、非 Git 快照去重、任务时间轴与一键沉淀**：超出 50 条热列表的历史任务自动追加归档至 `tasks-archive.jsonl` 并支持异步尾部按块游标翻页检索（`dsh_search_archive`，兼容跨块中文 UTF-8、CRLF 与快照边界）；非 Git 检查点支持 `.dshignore` 忽略与 `_blobs/` 内容哈希去重（GC 自动回收孤立 blob）；任务卡片内置阶段耗时时间轴瀑布条，并支持一键沉淀为模板 / 项目 Profile / `.dsh-commander.json`（`dsh_promote_task`）。
 15. **跨客户端独立运行、双端显式交接与只读隧道隔离（方案 C）**：DSH 插件随启动释放权威 `runtime/mcp-server.mjs` 与只读 `runtime/mcp-readonly.mjs`（不再依赖 `.gemini` 路径），调用端上报 `x-dsh-caller` / 版本 / 哈希以识别旧进程；安装器缺入口拒写并支持 4 级诊断（`scripts/doctor.mjs` / `dsh_doctor`）；审批强校验 `pendingInput`/`requestId` 并禁用文本兜底伪批准；同会话共享唯一监控循环防重复催办验收；断路器半开探针绑定 `probeToken` + TTL 防永久卡死；服务端按 `commander` / `readonly` scoped token 强校验路由白名单与 `Origin`，支持显式任务移交（`dsh_handoff_session`）；提供默认关闭的 ChatGPT Secure MCP Tunnel 只读启动器（`scripts/tunnel-readonly.mjs`）。
+16. **跨客户端可见的「DSH 指挥中心」界面**：新增 Antigravity 原生侧边栏 UI 插件（`sidecars/panel`，出现在右上角「插件」下拉菜单中，DSH 离线也可做 4 级自检与一键写入 Codex/Claude 等配置）与本机通用 Web 指挥台（`GET /ui`，可通过 `node scripts/open-ui.mjs` 一键在浏览器打开，共用同一份零依赖 `dashboard.html`）。
 
 ## 目录结构
 

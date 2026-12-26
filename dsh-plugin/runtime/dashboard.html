@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>DSH 指挥中心 (v12)</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--color-background-primary, #0f1117);
+      --card: var(--color-background-secondary, #171a23);
+      --card2: var(--color-background-tertiary, #1f2430);
+      --text: var(--color-text-primary, #eef1f6);
+      --muted: var(--color-text-secondary, #9aa4b2);
+      --border: var(--color-border-primary, rgba(255,255,255,.1));
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59,130,246,.16);
+      --radius: 10px;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: var(--color-background-primary, #f6f8fb);
+        --card: var(--color-background-secondary, #ffffff);
+        --card2: var(--color-background-tertiary, #eef2f7);
+        --text: var(--color-text-primary, #171c24);
+        --muted: var(--color-text-secondary, #5b6574);
+        --border: var(--color-border-primary, rgba(15,23,42,.12));
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 10px; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; }
+    .dot { width: 9px; height: 9px; border-radius: 99px; background: var(--err); display: inline-block; flex: none; }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,.6); }
+    .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
+    .sub { color: var(--muted); font-size: 12px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 99px;
+      font-size: 11px; font-weight: 600; background: var(--card2); color: var(--muted); border: 1px solid var(--border);
+    }
+    .badge.ok { color: #16a34a; border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.12); }
+    .badge.warn { color: #d97706; border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.12); }
+    .badge.err { color: #dc2626; border-color: rgba(239,68,68,.4); background: rgba(239,68,68,.12); }
+    .badge.info { color: #2563eb; border-color: rgba(59,130,246,.4); background: var(--accent-soft); }
+    .btn {
+      appearance: none; border: 1px solid var(--border); background: var(--card2); color: var(--text);
+      padding: 4px 9px; border-radius: 7px; font-size: 12px; cursor: pointer; font-weight: 500;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.danger { color: #ef4444; border-color: rgba(239,68,68,.4); }
+    .btn.ok { color: #16a34a; border-color: rgba(34,197,94,.4); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+    .stat { background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+    .stat-k { font-size: 11px; color: var(--muted); }
+    .stat-v { font-size: 15px; font-weight: 700; margin-top: 2px; word-break: break-all; }
+    .list { display: flex; flex-direction: column; gap: 6px; }
+    .item {
+      background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .title { font-weight: 600; word-break: break-word; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+    select, input[type="password"], input[type="text"] {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
+      padding: 4px 8px; font-size: 12px;
+    }
+    .toast {
+      position: fixed; right: 14px; bottom: 14px; max-width: 340px; padding: 8px 12px; border-radius: 8px;
+      background: #111827; color: #fff; font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.35);
+      border: 1px solid rgba(255,255,255,.15); opacity: 0; pointer-events: none; transition: opacity .18s;
+      z-index: 99;
+    }
+    .toast.show { opacity: 1; }
+    .toast.err { background: #7f1d1d; }
+    .auth-box { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .empty { color: var(--muted); text-align: center; padding: 12px 6px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <span id="statusDot" class="dot"></span>
+        <span>DSH 指挥中心</span>
+        <span id="verBadge" class="badge">v12</span>
+        <span id="modeBadge" class="badge info">连接中…</span>
+      </div>
+      <div class="row">
+        <button class="btn" id="btnProbe">4 级自检探测</button>
+        <button class="btn primary" id="btnRefresh">刷新</button>
+      </div>
+    </div>
+
+    <div id="authCard" class="card" style="display:none;">
+      <div class="card-hd"><span>输入桥接 Token（仅本机浏览器模式）</span></div>
+      <div class="sub">使用 <code>node scripts/open-ui.mjs</code> 可直接带 Token 打开；或从 <code>bridge.json</code> 复制粘贴，仅保存在当前标签页会话内。</div>
+      <div class="auth-box">
+        <input type="password" id="tokenInput" placeholder="粘贴 Bearer Token" style="flex:1;min-width:200px;" />
+        <button class="btn primary" id="btnSaveToken">连接</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <span>实时状态</span>
+        <span id="bridgeInfo" class="sub"></span>
+      </div>
+      <div class="grid" id="statsGrid">
+        <div class="stat"><div class="stat-k">DSH 桥接</div><div class="stat-v" id="stBridge">离线</div></div>
+        <div class="stat"><div class="stat-k">运行中任务</div><div class="stat-v" id="stRunning">0</div></div>
+        <div class="stat"><div class="stat-k">默认模型</div><div class="stat-v" id="stModel">-</div></div>
+        <div class="stat"><div class="stat-k">只读隧道</div><div class="stat-v" id="stReadonly">关闭</div></div>
+      </div>
+      <div id="staleWarn" class="sub" style="display:none;color:#f59e0b;"></div>
+      <div id="probeBox" class="mono" style="display:none;"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <span>任务监控 / 审批 / 显式交接</span>
+        <span id="taskCount" class="badge">0</span>
+      </div>
+      <div id="tasksList" class="list"><div class="empty">正在读取任务…</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd">
+        <span>跨客户端插件接入（Antigravity / Codex / Claude / Cursor / Windsurf）</span>
+        <span id="runtimeStatus" class="sub"></span>
+      </div>
+      <div id="clientsList" class="list"><div class="empty">正在扫描客户端…</div></div>
+      <div class="sub">提示：Codex / Claude 等无侧边栏面板菜单的客户端，可运行 <code>node scripts/open-ui.mjs</code> 在浏览器打开同一个指挥中心。ChatGPT 走独立只读隧道，默认关闭。</div>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
+  <script>
+    (function () {
+      const isSidecar = typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.fetch === 'function';
+      const $ = (id) => document.getElementById(id);
+      let toastTimer = null;
+
+      function showToast(msg, isErr) {
+        const el = $('toast');
+        el.textContent = String(msg || '');
+        el.className = 'toast show' + (isErr ? ' err' : '');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => { el.className = 'toast'; }, 3500);
+      }
+
+      // Extract #token=... for standalone browser mode and strip from URL bar
+      function initBrowserToken() {
+        if (isSidecar) return '';
+        const m = String(location.hash || '').match(/token=([^&]+)/);
+        if (m && m[1]) {
+          try { sessionStorage.setItem('dsh_cmd_token', decodeURIComponent(m[1])); } catch {}
+          try { history.replaceState(null, '', location.pathname + location.search); } catch {}
+        }
+        try { return sessionStorage.getItem('dsh_cmd_token') || ''; } catch { return ''; }
+      }
+
+      let browserToken = initBrowserToken();
+
+      function esc(s) {
+        return String(s == null ? '' : s)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      }
+
+      function statusBadge(st) {
+        if (st === 'running') return '<span class="badge info">运行中</span>';
+        if (st === 'input-required') return '<span class="badge warn">等待审批</span>';
+        if (st === 'idle') return '<span class="badge ok">已停稳</span>';
+        if (st === 'error' || st === 'budget-tripped') return '<span class="badge err">' + esc(st) + '</span>';
+        if (st === 'cancelled') return '<span class="badge">已取消</span>';
+        return '<span class="badge">' + esc(st || 'unknown') + '</span>';
+      }
+
+      async function apiGetSnapshot() {
+        if (isSidecar) {
+          const r = await window.sidecar.fetch('/api/snapshot');
+          if (!r.ok) throw new Error('Sidecar snapshot HTTP ' + r.status);
+          return await r.json();
+        }
+        if (!browserToken) {
+          $('authCard').style.display = 'flex';
+          return null;
+        }
+        const headers = { Authorization: 'Bearer ' + browserToken, 'x-dsh-caller': 'web-ui' };
+        const [healthR, doctorR] = await Promise.all([
+          fetch('/v1/health?includeTasks=1', { headers }),
+          fetch('/v1/doctor', { headers }),
+        ]);
+        if (healthR.status === 401) {
+          $('authCard').style.display = 'flex';
+          throw new Error('Token 无效或已过期，请重新粘贴');
+        }
+        if (!healthR.ok) throw new Error('桥接 /v1/health HTTP ' + healthR.status);
+        const health = await healthR.json();
+        const doctor = doctorR.ok ? await doctorR.json() : null;
+        $('authCard').style.display = 'none';
+        return {
+          mode: 'web-bridge',
+          bridgeOnline: true,
+          bridgeUrl: location.origin,
+          health,
+          tasks: Array.isArray(health.tasks) ? health.tasks : [],
+          clients: doctor?.clients || [],
+          runtime: {
+            mcpServerPath: doctor?.mcpServerPath || '',
+            mcpHash: doctor?.expectedMcpHash || '',
+            readonlyMcpHash: doctor?.expectedReadonlyMcpHash || '',
+          },
+          staleCallers: health.staleCallers || [],
+        };
+      }
+
+      async function apiAction(action, payload) {
+        if (isSidecar) {
+          const r = await window.sidecar.fetch('/api/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action, payload }),
+          });
+          const data = await r.json().catch(() => ({}));
+          if (!r.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + r.status));
+          return data;
+        }
+        const headers = {
+          Authorization: 'Bearer ' + browserToken,
+          'Content-Type': 'application/json',
+          'x-dsh-caller': 'web-ui',
+        };
+        let url = '';
+        let method = 'POST';
+        let body = payload || {};
+        if (action === 'probe') {
+          url = '/v1/doctor?probe=1';
+          method = 'GET';
+        } else if (action === 'install-client') {
+          url = '/v1/clients/install';
+        } else if (action === 'approve' || action === 'deny') {
+          url = '/v1/session/' + encodeURIComponent(payload.sessionId) + '/respond';
+          body = { decision: action, requestId: payload.requestId || '' };
+        } else if (action === 'cancel') {
+          url = '/v1/session/' + encodeURIComponent(payload.sessionId) + '/cancel';
+          body = {};
+        } else if (action === 'handoff') {
+          url = '/v1/session/' + encodeURIComponent(payload.sessionId) + '/handoff';
+          body = { toClient: payload.toClient, expectedOwner: payload.expectedOwner || '', fromClient: 'web-ui' };
+        } else {
+          throw new Error('未知操作: ' + action);
+        }
+        const r = await fetch(url, { method, headers, body: method === 'GET' ? undefined : JSON.stringify(body) });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + r.status));
+        return data;
+      }
+
+      function render(snap) {
+        if (!snap) return;
+        const online = Boolean(snap.bridgeOnline);
+        $('statusDot').className = 'dot' + (online ? ' ok' : '');
+        $('modeBadge').textContent = isSidecar ? 'Antigravity 面板' : '本机 Web 指挥台';
+        const h = snap.health || {};
+        $('verBadge').textContent = h.version ? ('v' + String(h.version).split('.')[0]) : 'v12';
+        $('stBridge').textContent = online ? '在线' : '离线';
+        $('bridgeInfo').textContent = online ? (snap.bridgeUrl || '') + (h.bridgeProtocolVersion ? ' · proto ' + h.bridgeProtocolVersion : '') : '未检测到运行中的 DSH Desktop';
+
+        const tasks = Array.isArray(snap.tasks) ? snap.tasks : [];
+        const running = tasks.filter((t) => t.status === 'running').length;
+        $('stRunning').textContent = String(running);
+        const eff = h.effectiveModel || h.dshDefaultModel;
+        $('stModel').textContent = eff && eff.model ? eff.model : '-';
+        const ro = h.readonly || {};
+        $('stReadonly').textContent = ro.enabled ? ('已开 (' + (ro.allowedProjectsCount || 0) + ' 项目)') : '关闭';
+
+        const stale = Array.isArray(snap.staleCallers) ? snap.staleCallers : [];
+        if (stale.length > 0) {
+          $('staleWarn').style.display = 'block';
+          $('staleWarn').textContent = '⚠ 检测到升级前未重启的旧调用进程：' + stale.map((s) => s.caller + '(v' + (s.mcpVersion || '?') + ')').join('、');
+        } else {
+          $('staleWarn').style.display = 'none';
+        }
+
+        if (snap.runtime?.mcpServerPath) {
+          $('runtimeStatus').textContent = (snap.runtime.mcpHash ? 'hash ' + snap.runtime.mcpHash : '');
+        }
+
+        $('taskCount').textContent = String(tasks.length);
+        const tasksEl = $('tasksList');
+        if (!online) {
+          tasksEl.innerHTML = '<div class="empty">DSH Desktop 当前离线；打开 DSH Desktop 后此处将自动显示实时任务与审批。</div>';
+        } else if (tasks.length === 0) {
+          tasksEl.innerHTML = '<div class="empty">暂无远程任务记录。</div>';
+        } else {
+          tasksEl.innerHTML = tasks.slice(0, 15).map((t) => {
+            const pendingReqId = t.pendingInput?.requestId || t.pendingInput?.id || '';
+            const owner = t.ownerClient || '未指定';
+            const btns = [];
+            if (t.status === 'input-required') {
+              btns.push('<button class="btn ok" data-act="approve" data-sid="' + esc(t.sessionId) + '" data-req="' + esc(pendingReqId) + '">批准</button>');
+              btns.push('<button class="btn danger" data-act="deny" data-sid="' + esc(t.sessionId) + '" data-req="' + esc(pendingReqId) + '">拒绝</button>');
+            }
+            if (t.status === 'running') {
+              btns.push('<button class="btn danger" data-act="cancel" data-sid="' + esc(t.sessionId) + '">取消</button>');
+            }
+            btns.push(
+              '<select data-sel-sid="' + esc(t.sessionId) + '">' +
+                '<option value="codex">→ Codex</option>' +
+                '<option value="antigravity">→ Antigravity</option>' +
+                '<option value="claude-code">→ Claude Code</option>' +
+                '<option value="windsurf">→ Windsurf</option>' +
+                '<option value="cursor">→ Cursor</option>' +
+              '</select>' +
+              '<button class="btn" data-act="handoff" data-sid="' + esc(t.sessionId) + '" data-owner="' + esc(t.ownerClient || '') + '">移交</button>'
+            );
+            return '<div class="item">' +
+              '<div class="item-top">' +
+                '<div class="row">' + statusBadge(t.status) + '<span class="title">' + esc(t.title || t.sessionId) + '</span></div>' +
+                '<span class="sub">负责端: ' + esc(owner) + (t.handoffSeq ? ' (#' + t.handoffSeq + ')' : '') + '</span>' +
+              '</div>' +
+              '<div class="item-top">' +
+                '<span class="mono">' + esc(t.sessionId) + (t.elapsedSec ? ' · ' + t.elapsedSec + 's' : '') + (t.approvalWaitSec ? ' · 待审 ' + t.approvalWaitSec + 's' : '') + (t.verifyResult ? (t.verifyResult.passed ? ' · 验收✓' : ' · 验收✗') : '') + '</span>' +
+                '<div class="row">' + btns.join('') + '</div>' +
+              '</div>' +
+            '</div>';
+          }).join('');
+        }
+
+        const clients = Array.isArray(snap.clients) ? snap.clients : [];
+        const clientsEl = $('clientsList');
+        if (clients.length === 0) {
+          clientsEl.innerHTML = '<div class="empty">未获取到客户端列表。</div>';
+        } else {
+          clientsEl.innerHTML = clients.map((c) => {
+            let badgeCls = 'badge';
+            let badgeText = c.detected ? '已检测未配置' : '未检测到';
+            if (c.configured) {
+              if (c.configuredScriptExists === false) { badgeCls = 'badge err'; badgeText = '脚本缺失'; }
+              else if (c.hashMatches === false) { badgeCls = 'badge warn'; badgeText = '版本漂移'; }
+              else { badgeCls = 'badge ok'; badgeText = '已对齐'; }
+            }
+            return '<div class="item">' +
+              '<div class="item-top">' +
+                '<div class="row"><strong>' + esc(c.name) + '</strong><span class="' + badgeCls + '">' + badgeText + '</span></div>' +
+                (c.writable ? '<button class="btn" data-act="install-client" data-cid="' + esc(c.id) + '">' + (c.configured ? '重新写入' : '一键写入') + '</button>' : '<span class="sub">插件自管</span>') +
+              '</div>' +
+              '<div class="mono">' + esc(c.configPath) + (c.statusWarning ? ' · ⚠ ' + esc(c.statusWarning) : '') + '</div>' +
+            '</div>';
+          }).join('');
+        }
+      }
+
+      async function refresh() {
+        try {
+          const snap = await apiGetSnapshot();
+          render(snap);
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+        }
+      }
+
+      document.body.addEventListener('click', async (ev) => {
+        const btn = ev.target.closest('button[data-act]');
+        if (!btn) return;
+        const act = btn.getAttribute('data-act');
+        btn.disabled = true;
+        try {
+          if (act === 'install-client') {
+            const r = await apiAction('install-client', { clientId: btn.getAttribute('data-cid') });
+            showToast('已写入 ' + (r.name || btn.getAttribute('data-cid')) + (r.backupPath ? '（已备份）' : ''));
+          } else if (act === 'approve' || act === 'deny') {
+            await apiAction(act, { sessionId: btn.getAttribute('data-sid'), requestId: btn.getAttribute('data-req') });
+            showToast(act === 'approve' ? '已发送批准' : '已发送拒绝');
+          } else if (act === 'cancel') {
+            await apiAction('cancel', { sessionId: btn.getAttribute('data-sid') });
+            showToast('已请求取消任务');
+          } else if (act === 'handoff') {
+            const sid = btn.getAttribute('data-sid');
+            const sel = document.querySelector('select[data-sel-sid="' + sid + '"]');
+            const toClient = sel ? sel.value : 'codex';
+            const r = await apiAction('handoff', {
+              sessionId: sid,
+              toClient,
+              expectedOwner: btn.getAttribute('data-owner') || '',
+            });
+            showToast('已移交至 ' + (r.packet?.ownerClient || toClient) + ' (#' + (r.packet?.handoffSeq || '') + ')');
+          }
+          await refresh();
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      $('btnRefresh').addEventListener('click', () => void refresh());
+      $('btnProbe').addEventListener('click', async () => {
+        $('btnProbe').disabled = true;
+        try {
+          const r = await apiAction('probe', {});
+          const probe = r.stdioProbe || r;
+          const el = $('probeBox');
+          el.style.display = 'block';
+          el.textContent = probe.ok
+            ? ('✔ MCP stdio 自检通过：v' + probe.serverVersion + '，共 ' + probe.toolCount + ' 个工具')
+            : ('✖ MCP stdio 自检失败：' + (probe.error || '未知错误'));
+          showToast(probe.ok ? '4 级自检探测通过' : '探测失败', !probe.ok);
+        } catch (err) {
+          showToast(err?.message || String(err), true);
+        } finally {
+          $('btnProbe').disabled = false;
+        }
+      });
+      $('btnSaveToken').addEventListener('click', () => {
+        const t = $('tokenInput').value.trim();
+        if (!t) return;
+        browserToken = t;
+        try { sessionStorage.setItem('dsh_cmd_token', t); } catch {}
+        void refresh();
+      });
+
+      void refresh();
+      setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
+    })();
+  </script>
+</body>
+</html>
