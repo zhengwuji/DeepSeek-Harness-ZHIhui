@@ -3,32 +3,38 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>DSH 指挥中心 (v12)</title>
+  <title>DSH 指挥中心 (v13)</title>
   <style>
     :root {
-      color-scheme: light dark;
-      --bg: var(--color-background-primary, #0f1117);
-      --card: var(--color-background-secondary, #171a23);
-      --card2: var(--color-background-tertiary, #1f2430);
-      --text: var(--color-text-primary, #eef1f6);
-      --muted: var(--color-text-secondary, #9aa4b2);
-      --border: var(--color-border-primary, rgba(255,255,255,.1));
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --err: #ef4444;
-      --accent: #3b82f6;
-      --accent-soft: rgba(59,130,246,.16);
+      color-scheme: light;
+      --bg: #f4f6fa;
+      --card: #ffffff;
+      --card2: #eef2f7;
+      --text: #0f172a;
+      --muted: #334155;
+      --mono: #475569;
+      --border: #cbd5e1;
+      --ok: #15803d;
+      --warn: #b45309;
+      --err: #b91c1c;
+      --accent: #2563eb;
+      --accent-soft: #dbeafe;
       --radius: 10px;
     }
-    @media (prefers-color-scheme: light) {
-      :root {
-        --bg: var(--color-background-primary, #f6f8fb);
-        --card: var(--color-background-secondary, #ffffff);
-        --card2: var(--color-background-tertiary, #eef2f7);
-        --text: var(--color-text-primary, #171c24);
-        --muted: var(--color-text-secondary, #5b6574);
-        --border: var(--color-border-primary, rgba(15,23,42,.12));
-      }
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --card: #171a23;
+      --card2: #1f2533;
+      --text: #f1f5f9;
+      --muted: #cbd5e1;
+      --mono: #cbd5e1;
+      --border: rgba(255, 255, 255, .18);
+      --ok: #4ade80;
+      --warn: #fbbf24;
+      --err: #f87171;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, .22);
     }
     * { box-sizing: border-box; }
     body {
@@ -56,34 +62,35 @@
     .card-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
     .sub { color: var(--muted); font-size: 12px; }
     .badge {
-      display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 99px;
+      display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px;
       font-size: 11px; font-weight: 600; background: var(--card2); color: var(--muted); border: 1px solid var(--border);
     }
-    .badge.ok { color: #16a34a; border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.12); }
-    .badge.warn { color: #d97706; border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.12); }
-    .badge.err { color: #dc2626; border-color: rgba(239,68,68,.4); background: rgba(239,68,68,.12); }
-    .badge.info { color: #2563eb; border-color: rgba(59,130,246,.4); background: var(--accent-soft); }
+    .badge.ok { color: var(--ok); border-color: rgba(21,128,61,.35); background: rgba(34,197,94,.14); }
+    .badge.warn { color: var(--warn); border-color: rgba(180,83,9,.38); background: rgba(245,158,11,.16); }
+    .badge.err { color: var(--err); border-color: rgba(185,28,28,.38); background: rgba(239,68,68,.14); }
+    .badge.info { color: var(--accent); border-color: rgba(37,99,235,.38); background: var(--accent-soft); }
     .btn {
-      appearance: none; border: 1px solid var(--border); background: var(--card2); color: var(--text);
-      padding: 4px 9px; border-radius: 7px; font-size: 12px; cursor: pointer; font-weight: 500;
+      appearance: none; border: 1px solid var(--border); background: var(--card); color: var(--text);
+      padding: 4px 10px; border-radius: 7px; font-size: 12px; cursor: pointer; font-weight: 600;
     }
-    .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
     .btn:disabled { opacity: .45; cursor: not-allowed; }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    .btn.danger { color: #ef4444; border-color: rgba(239,68,68,.4); }
-    .btn.ok { color: #16a34a; border-color: rgba(34,197,94,.4); }
+    .btn.primary:hover:not(:disabled) { filter: brightness(0.95); background: var(--accent); }
+    .btn.danger { color: var(--err); border-color: rgba(185,28,28,.45); }
+    .btn.ok { color: var(--ok); border-color: rgba(21,128,61,.45); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
     .stat { background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-    .stat-k { font-size: 11px; color: var(--muted); }
-    .stat-v { font-size: 15px; font-weight: 700; margin-top: 2px; word-break: break-all; }
+    .stat-k { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .stat-v { font-size: 15px; font-weight: 700; margin-top: 2px; word-break: break-all; color: var(--text); }
     .list { display: flex; flex-direction: column; gap: 6px; }
     .item {
       background: var(--card2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
       display: flex; flex-direction: column; gap: 5px;
     }
     .item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .title { font-weight: 600; word-break: break-word; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--muted); word-break: break-all; }
+    .title { font-weight: 600; word-break: break-word; color: var(--text); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--mono); word-break: break-all; }
     select, input[type="password"], input[type="text"] {
       background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 7px;
       padding: 4px 8px; font-size: 12px;
@@ -106,7 +113,7 @@
       <div class="brand">
         <span id="statusDot" class="dot"></span>
         <span>DSH 指挥中心</span>
-        <span id="verBadge" class="badge">v12</span>
+        <span id="verBadge" class="badge">v13</span>
         <span id="modeBadge" class="badge info">连接中…</span>
       </div>
       <div class="row">
@@ -135,7 +142,7 @@
         <div class="stat"><div class="stat-k">默认模型</div><div class="stat-v" id="stModel">-</div></div>
         <div class="stat"><div class="stat-k">只读隧道</div><div class="stat-v" id="stReadonly">关闭</div></div>
       </div>
-      <div id="staleWarn" class="sub" style="display:none;color:#f59e0b;"></div>
+      <div id="staleWarn" class="sub" style="display:none;color:var(--warn);font-weight:600;"></div>
       <div id="probeBox" class="mono" style="display:none;"></div>
     </div>
 
@@ -163,6 +170,55 @@
       const isSidecar = typeof window !== 'undefined' && window.sidecar && typeof window.sidecar.fetch === 'function';
       const $ = (id) => document.getElementById(id);
       let toastTimer = null;
+
+      // Reliably pick light vs dark palette from actual host background luminance
+      // (avoids unreadable muted text when Antigravity runs light theme on a dark OS).
+      function parseRgb(str) {
+        if (!str) return null;
+        const hex = str.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+        if (hex) {
+          let h = hex[1];
+          if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+          return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+        }
+        const m = str.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+        return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+      }
+      function syncTheme() {
+        const root = document.documentElement;
+        const attrTheme = (root.getAttribute('data-host-theme') || root.className || '').toLowerCase();
+        if (attrTheme.includes('dark') && !attrTheme.includes('light')) {
+          root.setAttribute('data-theme', 'dark');
+          return;
+        }
+        if (attrTheme.includes('light') && !attrTheme.includes('dark')) {
+          root.setAttribute('data-theme', 'light');
+          return;
+        }
+        const cs = getComputedStyle(root);
+        const hostBg = cs.getPropertyValue('--color-background-primary').trim()
+          || cs.getPropertyValue('--vscode-editor-background').trim()
+          || cs.getPropertyValue('--bg-primary').trim();
+        const rgb = parseRgb(hostBg);
+        if (rgb) {
+          const lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+          root.setAttribute('data-theme', lum < 0.45 ? 'dark' : 'light');
+          return;
+        }
+        // Standalone browser without host variables: default to light unless explicitly dark
+        if (!isSidecar && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+          root.setAttribute('data-theme', 'dark');
+        } else {
+          root.setAttribute('data-theme', 'light');
+        }
+      }
+      syncTheme();
+      setTimeout(syncTheme, 120);
+      document.addEventListener('DOMContentLoaded', syncTheme);
+      try {
+        if (window.matchMedia) window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncTheme);
+        new MutationObserver(syncTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class', 'data-host-theme'] });
+      } catch {}
 
       function showToast(msg, isErr) {
         const el = $('toast');
