@@ -345,7 +345,8 @@
         $('statusDot').className = 'dot' + (online ? ' ok' : '');
         $('modeBadge').textContent = isSidecar ? 'Antigravity 面板' : '本机 Web 指挥台';
         const h = snap.health || {};
-        $('verBadge').textContent = h.version ? ('v' + String(h.version).split('.')[0]) : 'v12';
+        const defaultVer = $('verBadge').dataset.defaultVer || ($('verBadge').dataset.defaultVer = $('verBadge').textContent || 'v14');
+        $('verBadge').textContent = h.version ? ('v' + String(h.version).split('.')[0]) : defaultVer;
         $('stBridge').textContent = online ? '在线' : '离线';
         $('bridgeInfo').textContent = online ? (snap.bridgeUrl || '') + (h.bridgeProtocolVersion ? ' · proto ' + h.bridgeProtocolVersion : '') : '未检测到运行中的 DSH Desktop';
 
